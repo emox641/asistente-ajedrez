@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Chess } from 'chess.js';
-import { inferMove } from '../../src/game/inferMove';
+import { inferMove, inferMoveUnpruned } from '../../src/game/inferMove';
 import { START_FEN, expectedCells, squareIdx } from '../../src/game/boardGeometry';
 import type { Observation } from '../../src/types';
 
@@ -101,4 +101,54 @@ describe('inferMove', () => {
     expect(r.kind).toBe('moves');
     expect(ms).toBeLessThan(150);
   });
+
+  it('poda segura: una cota inferior no elimina rivales dentro del margen (ambigua)', () => {
+    const obs = obsFromFen(play(START_FEN, 'e2e4', 'g8f6'));
+    obs[squareIdx('g8')] = { cell: 'dark', confidence: 0.1 };
+    obs[squareIdx('f7')] = { cell: 'empty', confidence: 0.1 };
+    expect(inferMove(START_FEN, obs).kind).toBe('ambiguous');
+  });
+
+  it('poda segura: acepta a2a3 + e8g8 con una casilla de ruido (d4, 0.4)', () => {
+    const fen = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1';
+    const obs = obsFromFen(play(fen, 'a2a3', 'e8g8'));
+    obs[squareIdx('d4')] = { cell: 'light', confidence: 0.4 };
+    const r = inferMove(fen, obs);
+    expect(r.kind).toBe('moves');
+    if (r.kind === 'moves') {
+      expect(r.moves).toEqual([
+        { from: 'a2', to: 'a3' },
+        { from: 'e8', to: 'g8' },
+      ]);
+    }
+  });
+
+  it('con poda y sin poda coinciden en observaciones ruidosas', () => {
+    let seed = 12345;
+    const rnd = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+    const bases: Array<[string, string[]]> = [
+      [START_FEN, ['e2e4', 'e7e5']],
+      [START_FEN, ['e2e4', 'g8f6']],
+      [MIDGAME, ['e5g6', 'f7g6']],
+      [MIDGAME, ['e1g1', 'e8c8']],
+    ];
+    for (const [fen, mv] of bases) {
+      for (let k = 0; k < 3; k++) {
+        const obs = obsFromFen(play(fen, ...mv), 0.5 + rnd() * 0.5);
+        const n = 1 + Math.floor(rnd() * 3);
+        for (let j = 0; j < n; j++) {
+          const i = Math.floor(rnd() * 64);
+          const all = ['empty', 'light', 'dark'] as const;
+          obs[i] = { cell: all[Math.floor(rnd() * 3)], confidence: rnd() * 0.5 };
+        }
+        const a = inferMove(fen, obs);
+        const b = inferMoveUnpruned(fen, obs);
+        expect(a.kind).toBe(b.kind);
+        if (a.kind === 'moves' && b.kind === 'moves') expect(a.moves).toEqual(b.moves);
+      }
+    }
+  }, 120_000);
 });
