@@ -68,9 +68,10 @@ function lowerBound(res: number[], k: number): number {
 /**
  * Segundas jugadas legales con poda segura. Generarlas en modo verbose es lo más caro de chess.js,
  * así que se omite el origen `i` solo si una cota inferior demuestra que ninguna jugada desde él
- * puede quedar a menos de MARGIN del mejor resultado aceptable (`limit` = min(mejor, ACCEPT) + MARGIN). Una jugada cambia como máximo 4
+ * puede quedar dentro del margen global (`limit` = min(mejor global, ACCEPT) + MARGIN). Una jugada cambia como máximo 4
  * casillas (enroque); si su origen ya coincide con lo observado (no está en el residual) solo
  * puede corregir 3 del residual y además introduce una discrepancia de `confidence` en el origen.
+ * Las respuestas que promueven se generan solo con dama.
  */
 function secondMoves(chess: Chess, m1: VerboseMove, expected: Cell[], obs: Observation, res: number[], limit: number): VerboseMove[] {
   const mover: Cell = m1.color === 'w' ? 'dark' : 'light';
@@ -99,50 +100,69 @@ function secondMoves(chess: Chess, m1: VerboseMove, expected: Cell[], obs: Obser
   return out;
 }
 
-/** Jugadas legales; de las promociones solo la de dama. */
-function legalMoves(chess: Chess) {
-  return (chess.moves({ verbose: true }) as VerboseMove[]).filter((m) => !m.promotion || m.promotion === 'q');
-}
-
 function toUci(m: VerboseMove): UciMove {
   const u: UciMove = { from: m.from, to: m.to };
   if (m.promotion) u.promotion = m.promotion as UciMove['promotion'];
   return u;
 }
 
-function decide(cands: Candidate[]): InferResult | null {
-  cands.sort((a, b) => a.score - b.score);
-  const best = cands[0];
-  if (!best || best.score > ACCEPT) return null;
-  const close = cands.filter((c) => c.score - best.score < MARGIN);
-  if (close.length === 1) return { kind: 'moves', moves: best.moves, score: best.score };
-  return { kind: 'ambiguous', candidates: close.map((c) => c.moves) };
+/**
+ * Las secuencias que solo difieren en la pieza promovida en la 1.a jugada dan las mismas casillas.
+ * Si la variante con dama existe se queda solo ella (dama por defecto; la corrección permite cambiarla);
+ * si no, se conservan las variantes legales (empatan y la decisión será ambigua).
+ */
+function dropShadowedPromotions(cands: Candidate[]): Candidate[] {
+  const seqKey = (ms: UciMove[]) => ms.map((m) => m.from + m.to).join(' ');
+  const withQueen = new Set<string>();
+  for (const c of cands) if (c.moves.length === 2 && c.moves[0].promotion === 'q') withQueen.add(seqKey(c.moves) + (c.moves[1].promotion ?? ''));
+  return cands.filter(
+    (c) =>
+      !(c.moves.length === 2 && c.moves[0].promotion && c.moves[0].promotion !== 'q' && withQueen.has(seqKey(c.moves) + (c.moves[1].promotion ?? ''))),
+  );
 }
 
-export function inferMove(fen: string, obs: Observation): InferResult {
-  return infer(fen, obs, true);
-}
-
-/** Referencia sin podas (solo para pruebas): debe coincidir en `kind` con `inferMove`. */
-export function inferMoveUnpruned(fen: string, obs: Observation): InferResult {
-  return infer(fen, obs, false);
-}
-
-function infer(fen: string, obs: Observation, prune: boolean): InferResult {
-  if (mismatch(expectedCells(fen), obs) <= ACCEPT) return { kind: 'nochange' };
-
-  const chess = new Chess(fen);
-  const one: Candidate[] = [];
-  const two: Candidate[] = [];
-  const firsts = legalMoves(chess);
-  const cells = expectedCells(fen);
-  for (const m1 of firsts) {
-    const u1 = apply(cells, m1);
-    one.push({ moves: [toUci(m1)], score: mismatch(cells, obs) });
-    revert(cells, u1);
+/**
+ * Decisión unificada (R10) sobre "sin cambio" (puntuación `none`) y todas las hipótesis de jugadas.
+ * No modifica `cands`.
+ */
+function decide(none: number, cands: Candidate[]): InferResult {
+  const moves = [...cands].sort((a, b) => a.score - b.score);
+  const all = [none, ...moves.map((c) => c.score)].sort((a, b) => a - b);
+  const best = all[0];
+  const runnerUp = all.length > 1 ? all[1] : Infinity;
+  if (best <= ACCEPT + EPS && runnerUp - best >= MARGIN - EPS) {
+    if (none === best) return { kind: 'nochange' };
+    return { kind: 'moves', moves: moves[0].moves, score: moves[0].score };
   }
-  const r1 = decide(one);
-  if (r1) return r1;
+  if (best <= ACCEPT + EPS) {
+    return { kind: 'ambiguous', candidates: moves.filter((c) => c.score <= best + MARGIN + EPS).map((c) => c.moves) };
+  }
+  return { kind: 'ambiguous', candidates: moves.slice(0, 3).map((c) => c.moves) };
+}
+
+/**
+ * Deduce la jugada (o las dos: la propia y una respuesta rápida) que explica `obs`.
+ * Se puntúan con el mismo `mismatch` "sin cambio", todas las jugadas legales (promoción solo a dama)
+ * y las secuencias de 2 (con las cuatro promociones en la 1.a jugada). Se acepta la mejor solo si
+ * puntúa <= ACCEPT y la segunda, sea del tipo que sea, queda al menos MARGIN por encima.
+ */
+export function inferMove(fen: string, obs: Observation): InferResult {
+  const chess = new Chess(fen);
+  const cells = expectedCells(fen);
+  const none = mismatch(cells, obs);
+  let best = none;
+  const cands: Candidate[] = [];
+
+  const firsts = chess.moves({ verbose: true }) as VerboseMove[];
+  // "Sin cambio" y todas las de 1 jugada se puntúan exactas primero: fijan el mejor global para podar.
+  for (const m1 of firsts) {
+    if (m1.promotion && m1.promotion !== 'q') continue;
+    const u1 = apply(cells, m1);
+    const score = mismatch(cells, obs);
+    revert(cells, u1);
+    cands.push({ moves: [toUci(m1)], score });
+    if (score < best) best = score;
+  }
 
   // Se exploran primero las 1.as jugadas con menor cota: así el mejor se conoce pronto y poda más.
   const order = firsts.map((m1) => {
@@ -151,28 +171,73 @@ function infer(fen: string, obs: Observation, prune: boolean): InferResult {
     revert(cells, u1);
     return { m1, res, lb: lowerBound(res, 4) };
   });
-  if (prune) order.sort((x, y) => x.lb - y.lb);
-  let bestTwo = Infinity;
+  order.sort((x, y) => x.lb - y.lb);
   for (const { m1, res, lb } of order) {
-    const limit = Math.min(bestTwo, ACCEPT) + MARGIN + EPS;
-    if (prune && lb > limit) continue;
+    // Una rama con cota > limit no puede ser la mejor ni quedar dentro del margen de una aceptable.
+    const limit = Math.min(best, ACCEPT) + MARGIN + EPS;
+    if (lb > limit) continue;
     const u1 = apply(cells, m1);
-    const seconds = prune
-      ? secondMoves(chess, m1, cells, obs, res, limit)
-      : (chess.move(m1), legalMoves(chess));
-    for (const m2 of seconds) {
+    for (const m2 of secondMoves(chess, m1, cells, obs, res, limit)) {
       const u2 = apply(cells, m2);
       const score = mismatch(cells, obs);
-      two.push({ moves: [toUci(m1), toUci(m2)], score });
-      if (score < bestTwo) bestTwo = score;
       revert(cells, u2);
+      cands.push({ moves: [toUci(m1), toUci(m2)], score });
+      if (score < best) best = score;
     }
-    if (!prune) chess.undo();
     revert(cells, u1);
   }
-  const r2 = decide(two);
-  if (r2) return r2;
+  return decide(none, dropShadowedPromotions(cands));
+}
 
-  const best = [...one, ...two].sort((a, b) => a.score - b.score).slice(0, 3);
-  return { kind: 'ambiguous', candidates: best.map((c) => c.moves) };
+/**
+ * Oráculo para pruebas: enumeración exhaustiva sin podas ni deltas incrementales, con su propia
+ * lógica de decisión (no comparte `decide`). Debe coincidir con `inferMove` en `kind`, `moves` y,
+ * si es ambigua con la mejor hipótesis <= ACCEPT, en el conjunto de candidatos.
+ */
+export function inferMoveUnpruned(fen: string, obs: Observation): InferResult {
+  const score = (f: string) => {
+    const exp = expectedCells(f);
+    let s = 0;
+    for (let i = 0; i < 64; i++) if (exp[i] !== obs[i].cell) s += obs[i].confidence;
+    return s;
+  };
+  const hyps: { moves: UciMove[]; score: number }[] = [{ moves: [], score: score(fen) }];
+  const chess = new Chess(fen);
+  for (const m1 of chess.moves({ verbose: true })) {
+    const u1 = toUci(m1 as VerboseMove);
+    chess.move(m1);
+    if (!m1.promotion || m1.promotion === 'q') hyps.push({ moves: [u1], score: score(chess.fen()) });
+    for (const m2 of chess.moves({ verbose: true })) {
+      if (m2.promotion && m2.promotion !== 'q') continue;
+      // Promoción en la 1.a jugada: la variante no-dama solo cuenta si la de dama no admite esta respuesta.
+      if (m1.promotion && m1.promotion !== 'q') {
+        const q = new Chess(fen);
+        q.move({ from: m1.from, to: m1.to, promotion: 'q' });
+        const legalWithQueen = q.moves({ verbose: true }).some(
+          (r) => r.from === m2.from && r.to === m2.to && (r.promotion ?? '') === (m2.promotion ?? ''),
+        );
+        if (legalWithQueen) continue;
+      }
+      chess.move(m2);
+      hyps.push({ moves: [u1, toUci(m2 as VerboseMove)], score: score(chess.fen()) });
+      chess.undo();
+    }
+    chess.undo();
+  }
+
+  // Mejor y segunda sobre todas las hipótesis (la de índice 0 es "sin cambio").
+  let bestIdx = 0;
+  for (let k = 1; k < hyps.length; k++) if (hyps[k].score < hyps[bestIdx].score) bestIdx = k;
+  const best = hyps[bestIdx].score;
+  let second = Infinity;
+  for (let k = 0; k < hyps.length; k++) if (k !== bestIdx && hyps[k].score < second) second = hyps[k].score;
+
+  const moveHyps = hyps.slice(1).sort((a, b) => a.score - b.score);
+  if (best <= 0.5 + 1e-9) {
+    if (second - best >= 1.5 - 1e-9) {
+      return bestIdx === 0 ? { kind: 'nochange' } : { kind: 'moves', moves: hyps[bestIdx].moves, score: best };
+    }
+    return { kind: 'ambiguous', candidates: moveHyps.filter((h) => h.score <= best + 1.5 + 1e-9).map((h) => h.moves) };
+  }
+  return { kind: 'ambiguous', candidates: moveHyps.slice(0, 3).map((h) => h.moves) };
 }
