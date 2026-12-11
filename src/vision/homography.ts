@@ -50,12 +50,16 @@ export function project(h: number[], p: Point): Point {
   };
 }
 
-/** Relación mínima lado lejano / lado cercano aceptada. */
-export const MIN_SIDE_RATIO = 0.55;
+/**
+ * Relación mínima lado lejano / lado cercano aceptada (resolución R8 del controlador: 0.70;
+ * el plan decía 0.55, pero por debajo de ~0.7 las cabezas de las figuras tapan las bases de
+ * la fila de detrás y el muestreo de la franja inferior deja de ser fiable).
+ */
+export const MIN_SIDE_RATIO = 0.7;
 
 /**
  * Falso si el celular está demasiado inclinado: el lado lejano del tablero mide menos del
- * 55 % del lado cercano. Se comparan ambos pares de lados opuestos (arriba/abajo e
+ * 70 % del lado cercano. Se comparan ambos pares de lados opuestos (arriba/abajo e
  * izquierda/derecha) para que funcione también con el celular girado.
  */
 export function angleOk(c: Corners): boolean {

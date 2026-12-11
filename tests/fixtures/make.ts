@@ -62,7 +62,7 @@ export const HIGHLIGHT_ON_DARK: Rgb = [185, 202, 67];
 export const W = 640;
 export const H = 480;
 
-export const IDX = { e2: 52, e3: 44, e4: 36, g1: 62, f3: 45 } as const;
+export const IDX = { e2: 52, e3: 44, e4: 36, g1: 62, f3: 45, b1: 57, c3: 42, d2: 51 } as const;
 
 /** Posición inicial con blancas abajo, en orden de rejilla. */
 export function startCells(): Cell[] {
@@ -90,6 +90,13 @@ export interface BoardSpec {
   heights?: Record<number, number>;
   /** Ancho del marco en casillas (solo si palette.frame). */
   frameWidth?: number;
+  /**
+   * Coordenadas como las dibuja chess.com: letras a–h abajo a la derecha de la fila
+   * inferior y números 1–8 arriba a la izquierda de la columna izquierda (blancas abajo).
+   */
+  coordinates?: boolean;
+  /** Piezas planas en posiciones fraccionarias del tablero (p. ej. un peón deslizándose). */
+  floating?: Array<{ col: number; row: number; cell: Cell }>;
 }
 
 const SQ = 60; // píxeles por casilla en la imagen cenital intermedia
@@ -194,10 +201,25 @@ export function renderBoard(spec: BoardSpec): Scene {
       const x0 = f + col * SQ;
       const y0 = f + row * SQ;
       cv.rectangle(board, new cv.Point(x0, y0), new cv.Point(x0 + SQ - 1, y0 + SQ - 1), rgba(color), -1);
+      if (spec.coordinates) {
+        // Glifo en el color de la otra casilla, como chess.com.
+        const glyph = rgba(isLight ? p.dark : p.light);
+        const font = cv.FONT_HERSHEY_SIMPLEX;
+        if (row === 7) {
+          const letter = 'abcdefgh'[col];
+          cv.putText(board, letter, new cv.Point(x0 + Math.round(0.72 * SQ), y0 + Math.round(0.9 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
+        }
+        if (col === 0) {
+          cv.putText(board, String(8 - row), new cv.Point(x0 + Math.round(0.05 * SQ), y0 + Math.round(0.27 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
+        }
+      }
       if (spec.style === 'flat' && spec.cells[idx] !== 'empty') {
         drawFlatPiece(cv, board, x0, y0, SQ, p, spec.cells[idx]);
       }
     }
+  }
+  for (const fp of spec.floating ?? []) {
+    drawFlatPiece(cv, board, f + fp.col * SQ, f + fp.row * SQ, SQ, p, fp.cell);
   }
 
   // Esquinas de la zona de juego en la imagen cenital (bordes de píxel: -0.5).
@@ -250,12 +272,38 @@ function rotateSquare(center: Point, half: number, angle: number): Corners {
   return pts as Corners;
 }
 
-export function boardTopdown(cells: Cell[] = startCells(), highlights?: BoardSpec['highlights']): Scene {
-  return renderBoard({ corners: TOPDOWN_CORNERS, palette: SCREEN, cells, style: 'flat', highlights });
+/** chess.com casi cenital, con las coordenadas a–h / 1–8 dibujadas como en el sitio. */
+export function boardTopdown(
+  cells: Cell[] = startCells(),
+  highlights?: BoardSpec['highlights'],
+  extra: Partial<BoardSpec> = {},
+): Scene {
+  return renderBoard({
+    corners: TOPDOWN_CORNERS, palette: SCREEN, cells, style: 'flat', highlights, coordinates: true, ...extra,
+  });
 }
 
-export function boardPerspective(cells: Cell[] = startCells(), heights?: Record<number, number>): Scene {
-  return renderBoard({ corners: PERSPECTIVE_CORNERS, palette: PHYSICAL, cells, style: 'standing', heights });
+export function boardPerspective(
+  cells: Cell[] = startCells(),
+  heights?: Record<number, number>,
+  extra: Partial<BoardSpec> = {},
+): Scene {
+  return renderBoard({ corners: PERSPECTIVE_CORNERS, palette: PHYSICAL, cells, style: 'standing', heights, ...extra });
+}
+
+/** Desenfoque gaussiano fuerte de todo el fotograma (cámara desenfocada). */
+export function defocus(frame: Frame, ksize = 15): Frame {
+  const cv = getCv();
+  const src = new cv.Mat(frame.height, frame.width, cv.CV_8UC4);
+  const dst = new cv.Mat();
+  try {
+    src.data.set(frame.data);
+    cv.GaussianBlur(src, dst, new cv.Size(ksize, ksize), 0);
+    return { data: new Uint8ClampedArray(dst.data), width: frame.width, height: frame.height };
+  } finally {
+    src.delete();
+    dst.delete();
+  }
 }
 
 /** Escena sin tablero: mesa con objetos, incluido un rectángulo grande liso (> 15 % del área). */

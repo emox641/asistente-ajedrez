@@ -53,6 +53,12 @@ describe('angleOk', () => {
   it('lado lejano al 50 % del cercano → demasiado inclinado', () => {
     expect(angleOk(trapezoid(0.5))).toBe(false);
   });
+  it('lado lejano al 65 % → demasiado inclinado (umbral R8: 70 %)', () => {
+    expect(angleOk(trapezoid(0.65))).toBe(false);
+  });
+  it('lado lejano al 72 % → bien', () => {
+    expect(angleOk(trapezoid(0.72))).toBe(true);
+  });
   it('lado lejano al 80 % → bien', () => {
     expect(angleOk(trapezoid(0.8))).toBe(true);
   });

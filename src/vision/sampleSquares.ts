@@ -14,8 +14,20 @@ export const CANNY_LOW = 40;
 export const CANNY_HIGH = 100;
 /** Diferencia mínima de gris con el fondo para contar un píxel como "pieza". */
 const FOREGROUND_DIFF = 12;
-/** Diferencia de gris pieza–fondo con la que el color se da por seguro. */
-const COLOR_FULL_CONF = 20;
+/** Margen (niveles de gris, por encima de la dispersión del fondo) para dar el color por seguro. */
+const COLOR_MARGIN = 20;
+/** Confianza máxima del color cuando la pieza de delante invade la franja. */
+const SPILL_COLOR_CONF = 0.5;
+/** Confianza máxima del color cuando la pista relativa y la absoluta discrepan. */
+const DISAGREE_COLOR_CONF = 0.3;
+/** Diferencia con el fondo a partir de la cual un píxel cuenta como "contenido" de la franja. */
+const DETAIL_DIFF = 8;
+/** Fracción de contenido sin bordes que hace dudosa una "vacía". */
+const LOW_DETAIL_FRACTION = 0.15;
+/** Confianza máxima de "vacía" cuando la franja tiene contenido pero no bordes. */
+const LOW_DETAIL_EMPTY_CONF = 0.4;
+/** Fracción derecha de la franja excluida en la fila inferior en modo pantalla (letras a–h). */
+const GLYPH_CUT = 0.3;
 /**
  * Confianza máxima de "vacía" cuando se descartaron muchos bordes por invasión: la pieza de
  * delante puede estar tapando una base. Queda por debajo del 0.6 que exige la detección de
@@ -47,7 +59,9 @@ const SPILL_SLOPE = 0.3;
  * - Confianza baja cerca de los umbrales, alta cuando la decisión es clara.
  */
 export function sampleSquares(frame: Frame, c: Corners, mode: Mode): GridObservation {
-  return measureSquares(frame, c, mode).map(classify);
+  const metrics = measureSquares(frame, c, mode);
+  const ctx = boardContext(metrics);
+  return metrics.map((m) => classify(m, ctx));
 }
 
 /** Medidas crudas de cada casilla (para depurar y ajustar umbrales en la Tarea 8). */
@@ -62,6 +76,21 @@ export interface SquareMetrics {
   pieceDiff: number;
   /** Media de (gris − fondo) de toda la franja (respaldo del color). */
   meanDiff: number;
+  /** Fracción de la zona central de la franja que se aparta del fondo más de 12 niveles. */
+  fgFraction: number;
+  /** Semiancho (p75 − p25)/2 del gris del fondo: alto con resaltado parcial, sombra o brillo. */
+  bgSpread: number;
+  /**
+   * La franja tiene "algo" (más del 15 % de la zona central se aparta del fondo más de 8
+   * niveles) pero sin bordes suficientes: desenfoque, pieza del color de la casilla…
+   */
+  lowDetail: boolean;
+}
+
+/** Gris típico de las casillas claras y oscuras de este tablero (vacías). */
+export interface BoardContext {
+  lightLum: number;
+  darkLum: number;
 }
 
 export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetrics[] {
@@ -101,17 +130,20 @@ export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetr
   const out: SquareMetrics[] = [];
   for (let row = 0; row < 8; row++) {
     for (let col = 0; col < 8; col++) {
-      out.push(measureSquare(grayData, edgeData, N, S, row, col));
+      out.push(measureSquare(grayData, edgeData, N, S, row, col, mode));
     }
   }
   return out;
 }
 
 function measureSquare(
-  gray: Uint8Array, edges: Uint8Array, N: number, S: number, row: number, col: number,
+  gray: Uint8Array, edges: Uint8Array, N: number, S: number, row: number, col: number, mode: Mode,
 ): SquareMetrics {
   const x0 = col * S + SIDE_MARGIN;
-  const x1 = (col + 1) * S - SIDE_MARGIN; // exclusivo
+  // chess.com dibuja la letra de la columna abajo a la derecha de la fila inferior de la
+  // imagen: en modo pantalla se excluye el 30 % derecho de esas franjas.
+  const glyphCut = mode === 'screen' && row === 7;
+  const x1 = glyphCut ? col * S + Math.round((1 - GLYPH_CUT) * S) : (col + 1) * S - SIDE_MARGIN; // exclusivo
   const y0 = row * S + Math.round((1 - BASE_STRIP) * S);
   const y1 = (row + 1) * S - BOTTOM_MARGIN; // exclusivo
   const area = (x1 - x0) * (y1 - y0);
@@ -147,24 +179,50 @@ function measureSquare(
       else own++;
     }
   }
+  // Banda del cuerpo invasor: entre el trazo de invasión más a la izquierda y el más a la
+  // derecha de cada fila. Sus píxeles no cuentan ni para el fondo ni para el color.
+  const W = x1 - x0;
+  const bandLo = new Int16Array(y1 - y0).fill(-1);
+  const bandHi = new Int16Array(y1 - y0).fill(-1);
+  for (let y = 0; y < y1 - y0; y++) {
+    for (let x = 0; x < W; x++) {
+      if (!spillMask[y * W + x]) continue;
+      if (bandLo[y] < 0) bandLo[y] = x;
+      bandHi[y] = x;
+    }
+  }
+  const inBand = (y: number, x: number) => {
+    const ry = y - y0;
+    return bandLo[ry] >= 0 && bandHi[ry] - bandLo[ry] >= 2 && x - x0 >= bandLo[ry] && x - x0 <= bandHi[ry];
+  };
+
   // Fondo: mediana de los laterales de la franja (fuera de la base de la pieza).
   const sideW = Math.round(0.18 * S);
+  const isSide = (lx: number) => lx < sideW || (!glyphCut && lx >= S - sideW);
   const bgVals: number[] = [];
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
-      const lx = x - col * S;
-      if (lx < sideW || lx >= S - sideW) bgVals.push(gray[y * N + x]);
+      if (isSide(x - col * S) && !inBand(y, x)) bgVals.push(gray[y * N + x]);
     }
   }
-  const bg = median(bgVals);
+  bgVals.sort((a, b) => a - b);
+  const bg = bgVals.length ? bgVals[bgVals.length >> 1] : 0;
+  // Rango intercuartílico / 2: no lo mueven unos pocos píxeles de contorno de la pieza.
+  const bgSpread = bgVals.length
+    ? (bgVals[Math.floor(0.75 * (bgVals.length - 1))] - bgVals[Math.floor(0.25 * (bgVals.length - 1))]) / 2
+    : 0;
   const fgVals: number[] = [];
   let sum = 0;
+  let central = 0;
+  let detail = 0;
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
       const d = gray[y * N + x] - bg;
       sum += d;
-      const lx = x - col * S;
-      if (lx >= sideW && lx < S - sideW && Math.abs(d) > FOREGROUND_DIFF) fgVals.push(d);
+      if (isSide(x - col * S) || inBand(y, x)) continue;
+      central++;
+      if (Math.abs(d) > DETAIL_DIFF) detail++;
+      if (Math.abs(d) > FOREGROUND_DIFF) fgVals.push(d);
     }
   }
   return {
@@ -173,17 +231,54 @@ function measureSquare(
     bg,
     pieceDiff: fgVals.length >= MIN_PIECE_PIXELS ? median(fgVals) : NaN,
     meanDiff: sum / area,
+    fgFraction: central ? fgVals.length / central : 0,
+    bgSpread,
+    lowDetail: central > 0 && detail / central > LOW_DETAIL_FRACTION,
   };
 }
 
-/** Decisión y confianza a partir de las medidas de una casilla. */
-export function classify(m: SquareMetrics): ObservedCell {
+/**
+ * Gris de las casillas claras y oscuras vacías del tablero: mediana del fondo de cada
+ * paridad entre las casillas que claramente no tienen nada (pocos bordes y sin "algo"
+ * en la franja); si una paridad no tiene ninguna, se usan todas las suyas.
+ */
+export function boardContext(metrics: SquareMetrics[]): BoardContext {
+  const classLum = (parity: number) => {
+    const all = metrics.filter((_, i) => ((i >> 3) + (i & 7)) % 2 === parity);
+    const clean = all.filter((m) => m.density < OCCUPIED_DENSITY / 2 && !m.lowDetail);
+    const use = (clean.length >= 2 ? clean : all).map((m) => m.bg);
+    return median(use);
+  };
+  const a = classLum(0);
+  const b = classLum(1);
+  return { lightLum: Math.max(a, b), darkLum: Math.min(a, b) };
+}
+
+/**
+ * Decisión y confianza a partir de las medidas de una casilla y del contexto del tablero.
+ *
+ * Vacía: confianza por distancia al umbral, con topes cuando falta evidencia:
+ *  - se descartaron bordes por invasión y propios + descartados superan el umbral → ≤ 0.5;
+ *  - muchos bordes descartados por invasión (> umbral/2) → ≤ 0.5;
+ *  - la franja tiene contenido sin bordes (`lowDetail`) → ≤ 0.4.
+ * Ocupada: el color se decide con dos pistas que deben coincidir:
+ *  - relativa: signo de (pieza − fondo de la casilla), con confianza
+ *    (|pieza − fondo| − dispersión del fondo) / 20;
+ *  - absoluta: gris de la pieza frente al punto medio entre casillas claras y oscuras del
+ *    tablero, con confianza |pieza − medio| / semidistancia.
+ *  Si discrepan (p. ej. pieza crema sobre un resaltado más claro que ella) manda la
+ *  absoluta y la confianza queda en 0.3. Si hubo bordes de invasión en la franja, el
+ *  color puede ser el de la pieza de delante: confianza ≤ 0.5.
+ */
+export function classify(m: SquareMetrics, ctx: BoardContext): ObservedCell {
   const th = OCCUPIED_DENSITY;
-  let occConf = clamp01(Math.abs(m.density - th) / (0.25 * th));
+  const occConf = clamp01(Math.abs(m.density - th) / (0.25 * th));
   if (m.density <= th) {
-    // Vacía; si se descartaron muchos bordes por invasión, la decisión es menos segura.
-    if (m.spillDensity > th / 2) occConf = Math.min(occConf, SPILL_EMPTY_CONF);
-    return { cell: 'empty', confidence: occConf };
+    let conf = occConf;
+    if (m.spillDensity > 0 && m.density + m.spillDensity > th) conf = Math.min(conf, SPILL_EMPTY_CONF);
+    if (m.spillDensity > th / 2) conf = Math.min(conf, SPILL_EMPTY_CONF);
+    if (m.lowDetail) conf = Math.min(conf, LOW_DETAIL_EMPTY_CONF);
+    return { cell: 'empty', confidence: conf };
   }
   let cell: Cell;
   let colConf: number;
@@ -192,9 +287,23 @@ export function classify(m: SquareMetrics): ObservedCell {
     cell = m.meanDiff >= 0 ? 'light' : 'dark';
     colConf = 0.3;
   } else {
-    cell = m.pieceDiff >= 0 ? 'light' : 'dark';
-    colConf = clamp01(Math.abs(m.pieceDiff) / COLOR_FULL_CONF);
+    const rel: Cell = m.pieceDiff >= 0 ? 'light' : 'dark';
+    const relConf = clamp01((Math.abs(m.pieceDiff) - m.bgSpread) / COLOR_MARGIN);
+    const piece = m.bg + m.pieceDiff;
+    const mid = (ctx.lightLum + ctx.darkLum) / 2;
+    const half = Math.max(10, (ctx.lightLum - ctx.darkLum) / 2);
+    const abs: Cell = piece >= mid ? 'light' : 'dark';
+    const absConf = clamp01(Math.abs(piece - mid) / half);
+    if (rel === abs) {
+      cell = rel;
+      colConf = Math.min(relConf, absConf);
+    } else {
+      cell = abs;
+      colConf = Math.min(DISAGREE_COLOR_CONF, absConf);
+    }
   }
+  // Si algo de la pieza de delante entra en la franja, el color puede ser el suyo.
+  if (m.spillDensity > 0) colConf = Math.min(colConf, SPILL_COLOR_CONF);
   return { cell, confidence: Math.min(occConf, colConf) };
 }
 
