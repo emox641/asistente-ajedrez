@@ -4,6 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "copy-engine": "node scripts/copy-engine.mjs",
+    "predev": "npm run copy-engine",
+    "prebuild": "npm run copy-engine",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
