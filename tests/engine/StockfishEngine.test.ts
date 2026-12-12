@@ -4,9 +4,7 @@ import { StockfishEngine } from '../../src/engine/StockfishEngine';
 
 const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
-function setup(isolated = false, cores = 8) {
-  vi.stubGlobal('crossOriginIsolated', isolated);
-  vi.stubGlobal('navigator', { hardwareConcurrency: cores });
+function fakeWorker() {
   const commands: string[] = [];
   const worker = {
     onmessage: null as ((event: { data: string }) => void) | null,
@@ -14,14 +12,73 @@ function setup(isolated = false, cores = 8) {
     postMessage(command: string) { commands.push(command); },
     terminate: vi.fn(),
   };
-  const workerFactory = vi.fn((_url: string) => worker as unknown as Worker);
-  const engine = new StockfishEngine({ workerFactory });
   const emit = (data: string) => worker.onmessage?.({ data });
-  const init = engine.init();
-  return { workerFactory, engine, commands, emit, init, worker };
+  return { worker, commands, emit };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+function setup(isolated = false, cores = 8) {
+  vi.stubGlobal('crossOriginIsolated', isolated);
+  vi.stubGlobal('navigator', { hardwareConcurrency: cores });
+  const first = fakeWorker();
+  const second = fakeWorker();
+  const workerFactory = vi.fn<(_url: string) => Worker>()
+    .mockReturnValueOnce(first.worker as unknown as Worker)
+    .mockReturnValueOnce(second.worker as unknown as Worker);
+  const engine = new StockfishEngine({ workerFactory });
+  const init = engine.init();
+  return { ...first, second, workerFactory, engine, init };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it.each(['error', 'timeout'] as const)('falls back to single after threaded %s', async failure => {
+  vi.useFakeTimers();
+  const { worker, second, engine, init, workerFactory } = setup(true);
+  void init.catch(() => {});
+  expect(engine.build).toBeUndefined();
+  if (failure === 'error') worker.onerror?.({ message: 'thread startup failed' });
+  else {
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(workerFactory).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  await Promise.resolve();
+  expect(worker.terminate).toHaveBeenCalledOnce();
+  expect(workerFactory.mock.calls).toEqual([['/engine/stockfish-19.js'], ['/engine/stockfish-19-single.js']]);
+  expect(engine.init()).toBe(init);
+  second.emit('uciok');
+  expect(second.commands).toEqual(['uci', 'setoption name Hash value 64', 'isready']);
+  second.emit('readyok');
+  await init;
+  expect(engine.build).toBe('single');
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('rejects when both builds fail', async () => {
+  const { worker, second, init, engine, workerFactory } = setup(true);
+  const rejected = expect(init).rejects.toThrow('single failed');
+  worker.onerror?.({ message: 'threaded failed' });
+  await Promise.resolve();
+  second.worker.onerror?.({ message: 'single failed' });
+  await rejected;
+  expect(second.worker.terminate).toHaveBeenCalledOnce();
+  expect(workerFactory).toHaveBeenCalledTimes(2);
+  expect(engine.build).toBeUndefined();
+});
+
+it('keeps the threaded build after successful startup', async () => {
+  vi.useFakeTimers();
+  const { emit, engine, init, workerFactory } = setup(true);
+  emit('uciok');
+  emit('readyok');
+  await init;
+  await vi.advanceTimersByTimeAsync(8001);
+  expect(engine.build).toBe('threaded');
+  expect(workerFactory).toHaveBeenCalledTimes(1);
+});
 
 it.each([
   [true, 16, 4], [true, 4, 3], [true, 1, 1], [false, 8, 0],

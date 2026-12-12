@@ -2,6 +2,7 @@ import type { Engine, UciMove } from '../types';
 import { parseBestMove } from './uci';
 
 type WorkerFactory = (url: string) => Worker;
+type Build = 'threaded' | 'single';
 interface Search {
   fen: string;
   movetimeMs: number;
@@ -13,7 +14,7 @@ export class StockfishEngine implements Engine {
   private readonly workerFactory: WorkerFactory;
   private worker?: Worker;
   private initialization?: Promise<void>;
-  private ready = false;
+  private activeBuild?: Build;
   private active?: Search;
   private queued?: Search;
   // UCI has no request IDs. A stopped go still owns the next bestmove.
@@ -23,19 +24,59 @@ export class StockfishEngine implements Engine {
     this.workerFactory = workerFactory;
   }
 
+  get build(): Build | undefined {
+    return this.activeBuild;
+  }
+
   init(): Promise<void> {
-    if (this.initialization) return this.initialization;
-    const threaded = globalThis.crossOriginIsolated === true;
-    this.initialization = new Promise<void>((resolve, reject) => {
-      const worker = this.workerFactory(threaded ? '/engine/stockfish-19.js' : '/engine/stockfish-19-single.js');
+    return this.initialization ??= this.initialize().catch(error => {
+      this.initialization = undefined;
+      throw error;
+    });
+  }
+
+  private async initialize(): Promise<void> {
+    if (globalThis.crossOriginIsolated === true) {
+      try {
+        await this.startWorker('threaded');
+        return;
+      } catch {
+        // Isolation allows shared memory, but pthread startup can still fail.
+      }
+    }
+    await this.startWorker('single');
+  }
+
+  private startWorker(build: Build): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const worker = this.workerFactory(build === 'threaded' ? '/engine/stockfish-19.js' : '/engine/stockfish-19-single.js');
       this.worker = worker;
       let phase: 'uci' | 'ready' | 'done' = 'uci';
+      const fail = (error: unknown) => {
+        if (this.worker !== worker) return;
+        clearTimeout(timer);
+        worker.onmessage = worker.onerror = null;
+        worker.terminate();
+        this.worker = undefined;
+        if (phase === 'done') {
+          const reason = error instanceof Error ? error : new Error(String(error));
+          this.active?.reject(reason);
+          this.queued?.reject(reason);
+          this.active = this.queued = this.activeBuild = undefined;
+          this.draining = false;
+          this.initialization = undefined;
+        } else {
+          reject(error);
+        }
+      };
+      const timer = setTimeout(() => fail(new Error('Stockfish timed out waiting for uciok')), 8000);
       worker.onmessage = ({ data }) => {
-        if (typeof data !== 'string') return;
+        if (this.worker !== worker || typeof data !== 'string') return;
         const line = data.trim();
         if (phase === 'uci' && line === 'uciok') {
+          clearTimeout(timer);
           phase = 'ready';
-          if (threaded) {
+          if (build === 'threaded') {
             const threads = Math.max(1, Math.min((navigator.hardwareConcurrency || 1) - 1, 4));
             worker.postMessage('setoption name Threads value ' + threads);
           }
@@ -43,29 +84,23 @@ export class StockfishEngine implements Engine {
           worker.postMessage('isready');
         } else if (phase === 'ready' && line === 'readyok') {
           phase = 'done';
-          this.ready = true;
+          this.activeBuild = build;
           resolve();
         } else if (/^bestmove\b/.test(line)) {
           this.finishSearch(line);
         }
       };
-      worker.onerror = event => {
-        const error = new Error(event.message || 'Stockfish worker failed');
-        reject(error);
-        this.active?.reject(error);
-        this.queued?.reject(error);
-        worker.terminate();
-        this.active = this.queued = this.worker = undefined;
-        this.ready = this.draining = false;
-        this.initialization = undefined;
-      };
-      worker.postMessage('uci');
+      worker.onerror = event => fail(new Error(event.message || 'Stockfish worker failed'));
+      try {
+        worker.postMessage('uci');
+      } catch (error) {
+        fail(error);
+      }
     });
-    return this.initialization;
   }
 
   bestMove(fen: string, movetimeMs: number): Promise<UciMove> {
-    if (!this.ready) return Promise.reject(new Error('Stockfish is not ready'));
+    if (!this.activeBuild) return Promise.reject(new Error('Stockfish is not ready'));
     if (this.active || this.queued) return Promise.reject(new Error('Search already pending'));
     return new Promise((resolve, reject) => {
       const search = { fen, movetimeMs, resolve, reject };
