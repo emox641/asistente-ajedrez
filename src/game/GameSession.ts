@@ -215,8 +215,17 @@ export class GameSession {
    */
   invalidateVision(): void {
     const cur = this._state.s;
-    if (!this._orientation || cur === 'game-over' || cur === 'board-lost' || cur === 'confirm-position'
+    if (!this._orientation || cur === 'game-over' || cur === 'confirm-position'
       || cur === 'needs-correction' || cur === 'promotion') return;
+    if (cur === 'board-lost') {
+      // El tablero vuelve a verse pero no se entiende (mano encima, pieza tirada).
+      if (this.confirmationRequired) return; // la siguiente rejilla legible pide confirmar
+      if (this.lostAt !== null && this.now() - this.lostAt > CONTINUITY_MS) {
+        this.confirmationRequired = true; // pérdida larga: hay que confirmar la posición
+        return;
+      }
+      this.lostAt = null; // pérdida breve: sin resolver, como cualquier otra lectura no explicada
+    }
     this.unresolvedAt ??= this.now();
     const correctable = this.now() - this.unresolvedAt >= UNRESOLVED_MS;
     if (this._state.s === 'unresolved' && this._state.correctable === correctable) return;

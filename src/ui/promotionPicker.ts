@@ -4,11 +4,11 @@ import './styles.css';
 
 /**
  * Pide la pieza de cada promoción de `moves` antes de registrarlas (la cámara solo ve el
- * color de la pieza). Dama preseleccionada; "Confirmar" devuelve las jugadas con la pieza
- * elegida. Las jugadas sin promoción se devuelven igual.
+ * color de la pieza). Se preselecciona la pieza que ya trae cada jugada (dama en las inferidas);
+ * "Confirmar" devuelve las jugadas con la pieza elegida. Las jugadas sin promoción se devuelven igual.
  */
 export function choosePromotion(root: HTMLElement, moves: UciMove[]): Promise<UciMove[]> {
-  const chosen = moves.map((m) => (m.promotion ? { ...m, promotion: 'q' as const } : { ...m }));
+  const chosen = moves.map((m) => ({ ...m }));
   const panel = document.createElement('section');
   panel.className = 'chess-panel chess-promotion';
   const title = document.createElement('strong');

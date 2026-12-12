@@ -280,7 +280,12 @@ function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['
     if (token !== pickToken) return;
     correctionBar.hidden = true;
     // Una candidata con promoción viene con dama: se pregunta la pieza antes de registrarla.
-    withPromotions(token, moves, (chosen) => finish(token, () => s.applyCorrection(chosen)));
+    // Con "Otra jugada" MiniBoard ya preguntó la pieza: no se vuelve a preguntar.
+    const fromCandidates = candidates.some((c) => c.length === moves.length
+      && c.every((m, i) => m.from === moves[i].from && m.to === moves[i].to && m.promotion === moves[i].promotion));
+    const record = (chosen: UciMove[]) => finish(token, () => s.applyCorrection(chosen));
+    if (fromCandidates) withPromotions(token, moves, record);
+    else record(moves);
   });
 }
 

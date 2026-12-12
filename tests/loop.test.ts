@@ -579,7 +579,7 @@ describe('GuardedEngine', () => {
     return { g, events };
   }
 
-  it('declares a stalled recovery dead once even if init later resolves', async () => {
+  it('declares a stalled recovery dead once and reports a late successful init as recovered (N3)', async () => {
     vi.useFakeTimers();
     try {
       const pending = deferred();
@@ -591,8 +591,31 @@ describe('GuardedEngine', () => {
       await vi.advanceTimersByTimeAsync(20000);
       expect(events).toEqual(['failure', 'dead']);
       pending.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      // El motor sí arrancó: se quita el aviso de error (una sola vez).
+      expect(events).toEqual(['failure', 'dead', 'recovered']);
+      inner.bestMove.mockResolvedValue(move);
+      await expect(g.bestMove('fen', 100)).resolves.toEqual(move);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('un init tardío de un reinicio ya sustituido no anuncia recuperación', async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferred();
+      const inner = fakeEngine();
+      inner.bestMove.mockRejectedValue(new Error('worker died'));
+      inner.init.mockReturnValueOnce(first.promise);
+      const { g, events } = guard(inner);
+      await expect(g.bestMove('fen', 100)).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(20000);
       expect(events).toEqual(['failure', 'dead']);
+      await expect(g.bestMove('fen', 100)).rejects.toThrow(); // ya muerto: invalida el worker
+      first.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events).not.toContain('recovered');
     } finally {
       vi.useRealTimers();
     }

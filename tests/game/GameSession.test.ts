@@ -380,6 +380,57 @@ describe('tablero sin resolver (C3)', () => {
   });
 });
 
+describe('tablero sin resolver tras una pérdida breve (N1)', () => {
+  const garbage = () => {
+    const cells = expectedCells(START_FEN);
+    for (let i = 16; i < 28; i++) cells[i] = 'light';
+    return gridFromCells(cells);
+  };
+
+  it('una rejilla que ninguna jugada explica tras perder el tablero < 3 s pasa a sin resolver y luego a corregible', async () => {
+    const t = clock();
+    const s = new GameSession('w', new FakeEngine(), 1500, t.fn);
+    await s.onStableGrid(gridFromFen(START_FEN));
+    const before = s.state;
+    t.now = 100;
+    await s.onStableGrid(null); // un brazo tapa el tablero
+    expect(s.state).toEqual({ s: 'board-lost' });
+    t.now = 1500;
+    await s.onStableGrid(garbage()); // vuelve a verse, pero con una pieza tirada
+    expect(s.state).toEqual({ s: 'unresolved', correctable: false });
+    t.now = 4600;
+    await s.onStableGrid(garbage()); // reintento del siguiente periodo estable
+    expect(s.state).toEqual({ s: 'unresolved', correctable: true });
+    await s.onStableGrid(gridFromFen(START_FEN)); // se recoloca la pieza
+    expect(s.state).toEqual(before);
+  });
+
+  it('una mano quieta (lectura descartada) tras una pérdida breve muestra sin resolver, no "No veo el tablero"', async () => {
+    const t = clock();
+    const s = new GameSession('w', new FakeEngine(), 1500, t.fn);
+    await s.onStableGrid(gridFromFen(START_FEN));
+    t.now = 100;
+    await s.onStableGrid(null);
+    t.now = 1000;
+    s.invalidateVision();
+    expect(s.state).toEqual({ s: 'unresolved', correctable: false });
+  });
+
+  it('tras una pérdida larga una lectura descartada no salta la confirmación de la posición', async () => {
+    const t = clock();
+    const s = new GameSession('w', new FakeEngine(), 1500, t.fn);
+    await s.onStableGrid(gridFromFen(START_FEN));
+    t.now = 100;
+    await s.onStableGrid(null);
+    t.now = 5000;
+    s.invalidateVision();
+    expect(s.state.s).toBe('board-lost');
+    t.now = 5100;
+    await s.onStableGrid(gridFromFen(START_FEN));
+    expect(s.state).toEqual({ s: 'confirm-position', turn: 'w', moves: [] });
+  });
+});
+
 describe('cambiar color y deshacer (I6, I7)', () => {
   it('cambiar color conserva posición e historial, invalida la búsqueda y recalcula el turno', async () => {
     const engine = new DeferredEngine();

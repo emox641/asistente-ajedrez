@@ -132,3 +132,10 @@ it('offers the search time with a Spanish label and the 1.5 s default', async ()
   button('Físico').click();
   expect(await setup).toEqual({ player: 'w', mode: 'physical', movetimeMs: 2000 });
 });
+
+it('keeps a piece the user already chose as the preselection', async () => {
+  const picked = choosePromotion(root, [{ from: 'a7', to: 'a8', promotion: 'n' }]);
+  expect([...root.querySelectorAll('button[aria-pressed="true"]')].map(b => b.textContent)).toEqual(['Caballo']);
+  button('Confirmar').click();
+  expect(await picked).toEqual([{ from: 'a7', to: 'a8', promotion: 'n' }]);
+});

@@ -546,10 +546,14 @@ export class GuardedEngine implements Engine {
     });
   }
 
+  /** Se incrementa en cada fallo: un arranque tardío de un worker ya descartado no cuenta. */
+  private recoveryGen = 0;
+
   private fail(id: number): void {
     this.stopped.delete(id);
     this.hooks.onFailure?.();
     if (this.recovering) return;
+    const gen = ++this.recoveryGen;
     if (this.retried) {
       this.inner.invalidate?.();
       this.hooks.onDead();
@@ -559,7 +563,12 @@ export class GuardedEngine implements Engine {
     this.recovering = true;
     let settled = false;
     const finish = (recovered: boolean) => {
-      if (settled) return;
+      if (settled) {
+        // Declarado muerto por tiempo, pero el arranque terminó bien después: el motor funciona
+        // (salvo que otro fallo posterior ya haya descartado ese worker).
+        if (recovered && gen === this.recoveryGen) this.hooks.onRecovered();
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       this.recovering = false;
