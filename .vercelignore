@@ -1,0 +1,10 @@
+node_modules
+dist
+.superpowers
+.claude
+public/engine
+testdata/*.mov
+testdata/*.mp4
+testdata/*.replay.json
+AVANCE.md
+.env*
