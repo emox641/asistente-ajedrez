@@ -1,4 +1,7 @@
 import type { Corners, Engine, GridObservation, UciMove } from './types';
+import type { Frame } from './vision/frame';
+import { MIN_CHECKER_SCORE } from './vision/detectBoard';
+import { homographyFromCorners, project } from './vision/homography';
 
 /** Confianza mínima para contar una casilla como bien vista. */
 export const CONFIDENT = 0.5;
@@ -15,6 +18,43 @@ export const PIN_SNAP_CELLS = 0.2;
 /** Con un periodo estable pero obstruido (reflejo), se vuelve a muestrear cada tanto. */
 export const GATED_RETRY_MS = 1000;
 
+/** Comprueba la alternancia en el área manual sin exigir un contorno exterior. */
+export function boardPresentAt(frame: Frame, corners: Corners): boolean {
+  let h: number[];
+  try {
+    h = homographyFromCorners(corners);
+  } catch {
+    return false;
+  }
+  const luminance: number[] = [];
+  let score = 0;
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      // Las cuatro esquinas interiores suelen quedar libres incluso con piezas.
+      const samples: number[] = [];
+      for (const dy of [0.2, 0.8]) {
+        for (const dx of [0.2, 0.8]) {
+          const p = project(h, { x: col + dx, y: row + dy });
+          const x = Math.floor(p.x);
+          const y = Math.floor(p.y);
+          if (!(x >= 0 && y >= 0 && x < frame.width && y < frame.height)) return false;
+          const i = (y * frame.width + x) * 4;
+          samples.push(0.299 * frame.data[i] + 0.587 * frame.data[i + 1] + 0.114 * frame.data[i + 2]);
+        }
+      }
+      samples.sort((a, b) => a - b);
+      const lum = (samples[1] + samples[2]) / 2;
+      const i = luminance.length;
+      const parity = (row + col) % 2 ? -1 : 1;
+      for (const neighbor of [col ? luminance[i - 1] : lum, row ? luminance[i - 8] : lum]) {
+        if (Math.abs(lum - neighbor) >= 10) score += parity * Math.sign(lum - neighbor);
+      }
+      luminance.push(lum);
+    }
+  }
+  return Math.abs(score) / 112 >= MIN_CHECKER_SCORE;
+}
+
 export function isObstructed(grid: GridObservation): boolean {
   let n = 0;
   for (const c of grid) if (c.confidence >= CONFIDENT) n++;
@@ -24,6 +64,7 @@ export function isObstructed(grid: GridObservation): boolean {
 /** Dependencias del bucle (la visión y la sesión reales en main.ts; falsas en las pruebas). */
 export interface LoopDeps<F> {
   detect(frame: F, prev: Corners | null): Corners | null;
+  present(frame: F, corners: Corners): boolean;
   sample(frame: F, corners: Corners): GridObservation;
   /** StabilityDetector.push: estable con estas esquinas, o null si no hay tablero. */
   stable(frame: F, corners: Corners | null): boolean;
@@ -57,8 +98,8 @@ export interface StepResult {
  *   vez y se reinicia el suavizado.
  * - Esquinas fijadas a mano: son el `prev` del seguimiento. Solo se acepta una detección que
  *   quede a menos de 0.2 casillas de las esquinas actuales (sigue el pulso, no salta a otro
- *   cuadrilátero); si no, se mantienen y cuenta como fallo. Tras 10 fallos el tablero se da
- *   por perdido igual que sin fijar y se sueltan. Con `setAutoUnpin(true)` (la partida ya
+ *   cuadrilátero); si no, se comprueba el patrón en la zona fijada. Tras 10 ausencias el
+ *   tablero se da por perdido, conservando las asas en waiting-start. Con `setAutoUnpin(true)` (la partida ya
  *   empezó) se sueltan en cuanto una detección coincide.
  * - Congelado (`freeze(true)`, p. ej. con una corrección abierta) no se detecta nada ni se
  *   cuenta ningún fallo.
@@ -144,24 +185,24 @@ export class BoardLoop<F> {
       raw = deps.detect(frame, null); // re-adquisición
     }
 
-    if (raw) {
+    const missingAtPin = this.pinned !== null && !raw && !deps.present(frame, prev!);
+    if (raw || (this.pinned && !missingAtPin)) {
       this.misses = 0;
       this.lostReported = false;
-      this._corners = deps.smoother.push(raw);
+      if (raw) this._corners = deps.smoother.push(raw);
     } else {
       this.misses++;
-      if (this.pinned) this._corners = this._corners ?? this.pinned;
       if (this.misses >= LOST_FRAMES && !this.lostReported) {
         this.lostReported = true;
-        this.pinned = null; // vuelve la re-adquisición normal
-        this._corners = null;
+        if (this.autoUnpin) this.pinned = null;
+        if (!this.pinned) this._corners = null;
         deps.smoother.reset();
         this.reportLost();
         event = 'lost';
       }
     }
 
-    const stable = deps.stable(frame, this._corners);
+    const stable = deps.stable(frame, missingAtPin ? null : this._corners);
     if (!stable || !this._corners) {
       this.served = false;
       this.retryAt = null;
@@ -213,7 +254,7 @@ export class BoardLoop<F> {
   private flushLost(): void {
     if (!this.lostPending || this.busy) return;
     this.lostPending = false;
-    if (this._corners === null) void this.exclusive(() => this.deps.onStableGrid(null));
+    if (this.lostReported) void this.exclusive(() => this.deps.onStableGrid(null));
   }
 }
 
@@ -241,7 +282,7 @@ export const SEARCH_GRACE_MS = 5000;
 
 export interface EngineGuardHooks {
   /** Una búsqueda falló (no detenida por la sesión): se intenta reiniciar el motor. */
-  onFailure(): void;
+  onFailure?(): void;
   /** El motor se reinició bien: la sesión puede volver a pedir la jugada. */
   onRecovered(): void;
   /** El motor no se pudo reiniciar (o vuelve a fallar enseguida). */
@@ -315,7 +356,7 @@ export class GuardedEngine implements Engine {
 
   private fail(id: number): void {
     this.stopped.delete(id);
-    this.hooks.onFailure();
+    this.hooks.onFailure?.();
     if (this.recovering) return;
     if (this.retried) {
       this.hooks.onDead();

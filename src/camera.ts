@@ -41,6 +41,11 @@ export class CameraKeeper {
   private tracks: MediaStreamTrack[] = [];
   private restarting: Promise<void> | null = null;
   private wanted = false;
+  private muteTimer: ReturnType<typeof setTimeout> | null = null;
+
+  get waitingForUnmute(): boolean {
+    return this.muteTimer !== null;
+  }
 
   constructor(
     private readonly video: HTMLVideoElement,
@@ -53,23 +58,32 @@ export class CameraKeeper {
   }
 
   /** Primera apertura: lanza si falla (main muestra "No se pudo abrir la cámara"). */
-  async start(): Promise<void> {
+  start(): Promise<void> {
     this.wanted = true;
-    await startCamera(this.video);
-    this.watch();
+    return this.open(false);
   }
 
   /** Para las pistas actuales y vuelve a abrir la cámara (una sola reconexión a la vez). */
   restart(): Promise<void> {
+    // Una vuelta a primer plano puede coincidir con la primera solicitud de permiso.
+    if (this.restarting) return this.restarting.catch(() => {});
+    return this.open(true);
+  }
+
+  private open(reconnect: boolean): Promise<void> {
     if (this.restarting) return this.restarting;
     this.restarting = (async () => {
-      this.hooks.onReconnecting();
-      this.stopTracks();
+      if (reconnect) {
+        this.hooks.onReconnecting();
+        this.stopTracks();
+      }
       try {
         await startCamera(this.video);
         this.watch();
-        this.hooks.onReconnected();
+        if (reconnect) this.hooks.onReconnected();
       } catch (err) {
+        this.stopTracks();
+        if (!reconnect) throw err;
         this.hooks.onError(err);
       } finally {
         this.restarting = null;
@@ -79,8 +93,17 @@ export class CameraKeeper {
   }
 
   private stopTracks(): void {
-    for (const t of this.tracks) t.stop();
+    this.clearMuteTimer();
+    const stream = this.video.srcObject as MediaStream | null;
+    const tracks = new Set([...this.tracks, ...(stream?.getTracks?.() ?? [])]);
     this.tracks = [];
+    this.video.srcObject = null;
+    for (const track of tracks) track.stop();
+  }
+
+  private clearMuteTimer(): void {
+    if (this.muteTimer !== null) clearTimeout(this.muteTimer);
+    this.muteTimer = null;
   }
 
   private watch(): void {
@@ -93,7 +116,16 @@ export class CameraKeeper {
         void this.restart();
       };
       track.addEventListener('ended', lost);
-      track.addEventListener('mute', lost);
+      track.addEventListener('mute', () => {
+        if (!this.tracks.includes(track) || this.waitingForUnmute || this.doc.visibilityState !== 'visible') return;
+        this.muteTimer = setTimeout(() => {
+          this.muteTimer = null;
+          lost();
+        }, 2000);
+      });
+      track.addEventListener('unmute', () => {
+        if (this.tracks.includes(track)) this.clearMuteTimer();
+      });
     }
   }
 }
@@ -111,18 +143,33 @@ const KICKS_BEFORE_RESTART = 2;
 export class FrameWatchdog {
   private last: number | null = null;
   private kicks = 0;
+  private retryAt: number | null = null;
+  private retryDelay = STALL_MS;
+
+  armRetry(now: number): void {
+    this.retryAt = now + this.retryDelay;
+    this.retryDelay = Math.min(8000, this.retryDelay * 2);
+  }
 
   frame(now: number): void {
+    this.retryDelay = STALL_MS;
+    this.retryAt = null;
     this.last = now;
     this.kicks = 0;
   }
 
   pause(): void {
+    this.retryAt = null;
     this.last = null;
     this.kicks = 0;
   }
 
   check(now: number): 'ok' | 'kick' | 'restart' {
+    if (this.retryAt !== null) {
+      if (now < this.retryAt) return 'ok';
+      this.pause();
+      return 'restart';
+    }
     if (this.last === null || now - this.last < STALL_MS) return 'ok';
     this.last = now; // espera otro STALL_MS antes de volver a actuar
     this.kicks++;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BoardLoop, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { BoardLoop, boardPresentAt, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
 import type { Engine, UciMove } from '../src/types';
 import type { Corners, GridObservation } from '../src/types';
 
@@ -27,6 +27,7 @@ function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confid
   const deps = {
     detect: vi.fn((_f: unknown, prev: Corners | null) => (opts.detect ? opts.detect(prev) : C)),
     sample: vi.fn(() => grid(opts.confident ?? 64)),
+    present: vi.fn(() => true),
     stable: vi.fn((_f: unknown, c: Corners | null) => stable && c !== null),
     onStableGrid: vi.fn((g: GridObservation | null) => {
       calls.push(g);
@@ -217,6 +218,8 @@ describe('BoardLoop', () => {
     const pinned = shift(C, 7);
     let found: Corners | null = null;
     const t = setup({ detect: () => found });
+    t.deps.present.mockReturnValue(false);
+    t.loop.setAutoUnpin(true);
     t.loop.pin(pinned);
     expect(t.loop.corners).toEqual(pinned);
     for (let i = 0; i < LOST_FRAMES - 1; i++) t.loop.step(i);
@@ -236,12 +239,47 @@ describe('BoardLoop', () => {
     expect(t.loop.corners).toEqual(shift(C, 40));
   });
 
-  it('una detección rechazada por la tolerancia cuenta como fallo', () => {
-    const t = setup({ detect: () => shift(C, 30) });
+  it.each([{ detection: null }, { detection: shift(C, 30) }])('mantiene la rejilla manual sobre un tablero sin borde con detección $detection', async ({ detection }) => {
+    const frame = { width: 120, height: 120, data: new Uint8ClampedArray(120 * 120 * 4) };
+    for (let y = 10; y < 110; y++) {
+      for (let x = 10; x < 110; x++) {
+        const light = (Math.floor((x - 10) / 12.5) + Math.floor((y - 10) / 12.5)) % 2;
+        const i = (y * frame.width + x) * 4;
+        frame.data.fill(light ? 200 : 40, i, i + 3);
+      }
+    }
+    const t = setup({ detect: () => detection });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt });
+    loop.pin(C);
+    for (let period = 0; period < 3; period++) {
+      t.setStable(false);
+      loop.step(frame);
+      t.setStable(true);
+      for (let i = 0; i < 4 * LOST_FRAMES; i++) loop.step(frame);
+      await tick();
+      expect(loop.corners).toEqual(C);
+      expect(loop.isPinned).toBe(true);
+      expect(t.calls).toEqual(Array(period + 1).fill(grid(64)));
+      loop.setAutoUnpin(true);
+    }
+    frame.data.fill(128);
+    for (let i = 1; i < LOST_FRAMES; i++) expect(loop.step(frame).event).toBeNull();
+    expect(loop.step(frame).event).toBe('lost');
+    expect(loop.isPinned).toBe(false);
+  });
+
+  it('conserva las esquinas editables durante una pérdida real en waiting-start', async () => {
+    const t = setup({ detect: () => null });
+    t.deps.present.mockReturnValue(false);
     t.loop.pin(C);
-    for (let i = 0; i < LOST_FRAMES; i++) t.loop.step(i);
+    for (let i = 0; i < 2 * LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toEqual([null]);
-    expect(t.loop.isPinned).toBe(false);
+    expect(t.loop.isPinned).toBe(true);
+    expect(t.loop.corners).toEqual(C);
+    await tick();
+    t.deps.present.mockReturnValue(true);
+    t.setStable(true);
+    expect(t.loop.step(30).event).toBe('grid');
   });
 
   it('fuera de waiting-start suelta las esquinas en cuanto una detección coincide', () => {

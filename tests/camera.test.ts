@@ -2,7 +2,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CAMERA_CONSTRAINTS, CameraKeeper, FrameWatchdog, STALL_MS, startCamera } from '../src/camera';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 class FakeTrack extends EventTarget {
   readyState: 'live' | 'ended' = 'live';
@@ -23,6 +27,54 @@ function fakeDoc(state: 'visible' | 'hidden' = 'visible') {
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+it('tras fallar al abrir, recupera el procesamiento aunque la primera reconexión no dé fotogramas', async () => {
+  vi.doMock('../src/vision/cv', () => ({ loadCv: async () => {} }));
+  vi.doMock('../src/engine/StockfishEngine', () => ({
+    StockfishEngine: class { async init() {} stop() {} },
+  }));
+  const { BoardLoop } = await import('../src/loop');
+  const step = vi.spyOn(BoardLoop.prototype, 'step').mockReturnValue({
+    corners: null, stable: true, event: 'obstructed',
+  });
+  const rearm = vi.spyOn(BoardLoop.prototype, 'rearm');
+  const getUserMedia = vi.fn(async () => fakeStream().stream)
+    .mockRejectedValueOnce(new Error('interrumpido'))
+    .mockRejectedValueOnce(new Error('interrumpido'));
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+  const raf = vi.fn();
+  vi.stubGlobal('requestAnimationFrame', raf);
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const ctx = { setTransform: vi.fn(), clearRect: vi.fn(), drawImage: vi.fn(), getImageData: () => ({}) };
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+  document.body.innerHTML = '<div id="app"></div>';
+  await import('../src/main');
+  const video = document.querySelector('video')!;
+  const schedule = vi.fn();
+  video.requestVideoFrameCallback = schedule;
+  Object.defineProperties(video, { videoWidth: { value: 640 }, videoHeight: { value: 480 } });
+  const click = (name: string) => [...document.querySelectorAll('button')].find(b => b.textContent === name)!.click();
+  click('Blancas');
+  click('Pantalla');
+  await flush();
+  for (const now of [1000, 3000, 7000]) {
+    clock.mockReturnValue(now);
+    expect(raf).toHaveBeenCalled();
+    raf.mock.lastCall![0]();
+    await flush();
+  }
+  expect(getUserMedia).toHaveBeenCalledTimes(4);
+  schedule.mock.lastCall![0]();
+  expect(step).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('.app-hint')!.textContent).toContain('reflejo');
+  rearm.mockClear();
+  click('Deshacer');
+  expect(rearm).toHaveBeenCalledTimes(1);
+  click('Reiniciar');
+  expect(document.querySelector('.app-hint')!.textContent).toBe('');
+});
 
 describe('startCamera', () => {
   it('pide la cámara trasera y prepara el vídeo para iOS', async () => {
@@ -83,12 +135,27 @@ describe('CameraKeeper', () => {
     expect(t.events).toEqual(['reconnecting', 'reconnected']);
   });
 
-  it('al silenciarse la pista con la página visible también reconecta', async () => {
+  it.each([true, false])('espera dos segundos al silenciarse (se recupera: %s)', async (recovers) => {
+    vi.useFakeTimers();
     const t = setup();
     await t.keeper.start();
-    t.streams[0].track.dispatchEvent(new Event('mute'));
-    await flush();
-    expect(t.getUserMedia).toHaveBeenCalledTimes(2);
+    const track = t.streams[0].track;
+    track.dispatchEvent(new Event('mute'));
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(t.getUserMedia).toHaveBeenCalledTimes(1);
+    if (recovers) track.dispatchEvent(new Event('unmute'));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t.getUserMedia).toHaveBeenCalledTimes(recovers ? 1 : 2);
+  });
+
+  it('libera el stream asignado cuando play falla al abrir o reconectar', async () => {
+    const t = setup();
+    vi.mocked(t.video.play).mockRejectedValue(new Error('interrumpido'));
+    await expect(t.keeper.start()).rejects.toThrow();
+    expect(t.streams[0].track.stop).toHaveBeenCalledTimes(1);
+    await t.keeper.restart();
+    expect(t.streams[1].track.stop).toHaveBeenCalledTimes(1);
+    expect(t.video.srcObject).toBeNull();
   });
 
   it('en segundo plano espera a volver a ser visible para reconectar', async () => {
@@ -129,6 +196,22 @@ describe('CameraKeeper', () => {
 });
 
 describe('FrameWatchdog', () => {
+  it('reintenta sin fotogramas a 1, 2, 4 y 8 s hasta recibir vídeo', () => {
+    const w = new FrameWatchdog();
+    let now = 0;
+    for (const delay of [1000, 2000, 4000, 8000, 8000]) {
+      w.pause();
+      w.armRetry(now);
+      expect(w.check(now + delay - 1)).toBe('ok');
+      now += delay;
+      expect(w.check(now)).toBe('restart');
+    }
+    w.frame(now);
+    w.pause();
+    w.armRetry(now);
+    expect(w.check(now + 1000)).toBe('restart');
+  });
+
   it(`relanza la cadena si no llega un fotograma en ${STALL_MS} ms y reabre la cámara si sigue parada`, () => {
     const w = new FrameWatchdog();
     w.frame(0);

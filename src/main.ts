@@ -3,7 +3,7 @@ import './app.css';
 import { CameraKeeper, FrameWatchdog } from './camera';
 import { StockfishEngine } from './engine/StockfishEngine';
 import { GameSession, type SessionState } from './game/GameSession';
-import { BoardLoop, GuardedEngine } from './loop';
+import { BoardLoop, boardPresentAt, GuardedEngine } from './loop';
 import { CornerSmoother } from './overlay/CornerSmoother';
 import { drawGrid, drawHandles, drawOverlay, nearestCorner } from './overlay/drawOverlay';
 import { fitTransform, toFrame, type FitTransform } from './overlay/viewport';
@@ -83,7 +83,6 @@ const stockfish = new StockfishEngine();
 // Lo que recibe GameSession: si una búsqueda falla o no responde, reinicia el motor una vez;
 // así nunca se queda en "Pensando…" sin aviso.
 const engine = new GuardedEngine(stockfish, {
-  onFailure: () => loop.rearm(),
   onRecovered: () => {
     clearError(ENGINE_ERROR);
     loop.rearm(); // la sesión vuelve a pedir la jugada con la siguiente rejilla estable
@@ -112,12 +111,18 @@ let player: Color = 'w';
 let mode: Mode = 'physical';
 let session!: GameSession;
 let paused = true;
+let processingReady = false;
 
 const status = new StatusBar(statusRoot, {
-  onUndo: () => session.undo(),
+  onUndo: () => {
+    session.undo();
+    if (picking) dismissPick(); // Sin historial, undo no cambia el estado ni cierra el selector.
+    else loop.rearm();
+  },
   onReset: () => {
     loop.unpin();
     session.reset();
+    setHint(GLARE_HINT, false);
     loop.rearm();
   },
   onChangeColor: () => void chooseSetup(),
@@ -127,6 +132,7 @@ let board = new MiniBoard(boardRoot);
 const stability = new StabilityDetector();
 const loop = new BoardLoop<Frame>({
   detect: detectBoard,
+  present: boardPresentAt,
   sample: (f, c) => sampleSquares(f, c, mode),
   stable: (f, c) => stability.push(f, c),
   onStableGrid: (g) => session.onStableGrid(g),
@@ -164,13 +170,14 @@ function cancelPick(): void {
   board = new MiniBoard(boardRoot);
 }
 
-correctionBar.querySelector('button')!.onclick = () => {
+function dismissPick(): void {
   if (!picking) return;
   const s = session;
   cancelPick();
   // applyCorrection([]) no aplica ninguna jugada y vuelve al turno actual (rival o tú).
   void loop.exclusive(() => s.applyCorrection([])).then(() => loop.rearm());
-};
+}
+correctionBar.querySelector('button')!.onclick = dismissPick;
 
 function onState(st: SessionState): void {
   status.show(st);
@@ -334,11 +341,12 @@ canvas.addEventListener('pointercancel', endDrag);
 const watchdog = new FrameWatchdog();
 /** Generación de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
 let chain = 0;
+let lastVideoTime = -1;
 
 function onFrame(gen: number): void {
   if (gen !== chain) return;
   watchdog.frame(performance.now());
-  if (!paused && dragIndex < 0) {
+  if (processingReady && !paused && dragIndex < 0) {
     const frame = grabFrame();
     if (frame) {
       const r = loop.step(frame);
@@ -352,8 +360,16 @@ function onFrame(gen: number): void {
 }
 
 function scheduleFrame(gen: number): void {
-  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(() => onFrame(gen));
-  else requestAnimationFrame(() => onFrame(gen));
+  if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(() => onFrame(gen));
+  else requestAnimationFrame(() => {
+    if (gen !== chain) return;
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.currentTime === lastVideoTime) {
+      scheduleFrame(gen);
+      return;
+    }
+    lastVideoTime = video.currentTime;
+    onFrame(gen);
+  });
 }
 
 /** Empieza (o relanza) la cadena de fotogramas; la anterior queda muerta. */
@@ -365,16 +381,19 @@ function restartChain(): void {
 
 const camera = new CameraKeeper(video, {
   onReconnecting: () => {
+    chain++;
     setHint(RECONNECTING, true);
     watchdog.pause();
   },
   onReconnected: () => {
+    watchdog.armRetry(performance.now());
     setHint(RECONNECTING, false);
     clearError('No se pudo abrir la cámara');
     loop.rearm();
     restartChain();
   },
   onError: (err) => {
+    watchdog.armRetry(performance.now());
     console.error(err);
     setHint(RECONNECTING, false);
     showError('No se pudo abrir la cámara');
@@ -383,7 +402,7 @@ const camera = new CameraKeeper(video, {
 
 /** Vigilante en cada rAF: si no llegan fotogramas, relanza la cadena o reabre la cámara. */
 function watch(): void {
-  if (document.visibilityState === 'visible') {
+  if (document.visibilityState === 'visible' && !camera.waitingForUnmute) {
     const action = watchdog.check(performance.now());
     if (action === 'kick') restartChain();
     else if (action === 'restart') void camera.restart();
@@ -394,19 +413,17 @@ function watch(): void {
 // ---------- Arranque ----------
 async function main(): Promise<void> {
   await chooseSetup();
-  paused = true;
   try {
     await camera.start();
+    watchdog.frame(performance.now());
+    restartChain();
   } catch (err) {
     console.error(err);
     showError('No se pudo abrir la cámara');
-    return;
+    watchdog.armRetry(performance.now());
   }
-  const [cvOk] = await Promise.all([cvReady, engineReady]);
-  if (!cvOk) return;
-  paused = false;
-  restartChain();
   requestAnimationFrame(watch);
+  [processingReady] = await Promise.all([cvReady, engineReady]);
 }
 
 void main();
