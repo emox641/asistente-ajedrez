@@ -1,11 +1,17 @@
 import { defineConfig } from 'vitest/config';
+import basicSsl from '@vitejs/plugin-basic-ssl';
 
 const isolationHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
 };
 
+// `npm run dev:https` (HTTPS=1): certificado autofirmado para abrir la cámara desde el
+// iPhone en la red local. Sin la variable, dev, build y pruebas quedan igual.
+const https = process.env.HTTPS === '1';
+
 export default defineConfig({
+  plugins: https ? [basicSsl()] : [],
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
   test: {
