@@ -1,9 +1,9 @@
 import './ui/styles.css';
 import './app.css';
-import { startCamera } from './camera';
+import { CameraKeeper, FrameWatchdog } from './camera';
 import { StockfishEngine } from './engine/StockfishEngine';
 import { GameSession, type SessionState } from './game/GameSession';
-import { BoardLoop } from './loop';
+import { BoardLoop, GuardedEngine } from './loop';
 import { CornerSmoother } from './overlay/CornerSmoother';
 import { drawGrid, drawHandles, drawOverlay, nearestCorner } from './overlay/drawOverlay';
 import { fitTransform, toFrame, type FitTransform } from './overlay/viewport';
@@ -35,6 +35,7 @@ app.innerHTML = `
     <div class="app-panel">
       <p class="app-error" role="alert" hidden></p>
       <div class="app-status"></div>
+      <p class="app-hint" role="status" hidden></p>
       <div class="app-correction chess-panel chess-actions" hidden>
         <button type="button">No se movió nada</button>
       </div>
@@ -47,24 +48,53 @@ const video = $<HTMLVideoElement>('.app-video');
 const canvas = $<HTMLCanvasElement>('.app-overlay');
 const errorEl = $<HTMLParagraphElement>('.app-error');
 const statusRoot = $<HTMLDivElement>('.app-status');
+const hintEl = $<HTMLParagraphElement>('.app-hint');
 const correctionBar = $<HTMLDivElement>('.app-correction');
 const boardRoot = $<HTMLDivElement>('.app-board');
 const setupRoot = $<HTMLDivElement>('.app-setup');
 
 const errors = new Set<string>();
+function renderErrors(): void {
+  errorEl.textContent = [...errors].join(' · ');
+  errorEl.hidden = errors.size === 0;
+}
 function showError(message: string): void {
   errors.add(message);
-  errorEl.textContent = [...errors].join(' · ');
-  errorEl.hidden = false;
+  renderErrors();
+}
+function clearError(message: string): void {
+  if (errors.delete(message)) renderErrors();
 }
 
+/** Avisos pasajeros bajo el estado (reflejo, reconexión de la cámara). */
+const hints = new Set<string>();
+function setHint(message: string, on: boolean): void {
+  if (on) hints.add(message);
+  else hints.delete(message);
+  hintEl.textContent = [...hints].join(' · ');
+  hintEl.hidden = hints.size === 0;
+}
+const ENGINE_ERROR = 'No se pudo cargar el motor';
+const GLARE_HINT = 'Hay un reflejo o algo tapa el tablero';
+const RECONNECTING = 'Reconectando la cámara…';
+
 // ---------- Motor y visión (se cargan mientras el usuario elige) ----------
-const engine = new StockfishEngine();
-const engineReady = engine.init().then(
+const stockfish = new StockfishEngine();
+// Lo que recibe GameSession: si una búsqueda falla o no responde, reinicia el motor una vez;
+// así nunca se queda en "Pensando…" sin aviso.
+const engine = new GuardedEngine(stockfish, {
+  onFailure: () => loop.rearm(),
+  onRecovered: () => {
+    clearError(ENGINE_ERROR);
+    loop.rearm(); // la sesión vuelve a pedir la jugada con la siguiente rejilla estable
+  },
+  onDead: () => showError(ENGINE_ERROR),
+});
+const engineReady = stockfish.init().then(
   () => true,
   (err) => {
     console.error(err);
-    showError('No se pudo cargar el motor');
+    showError(ENGINE_ERROR);
     return false;
   },
 );
@@ -88,6 +118,7 @@ const status = new StatusBar(statusRoot, {
   onReset: () => {
     loop.unpin();
     session.reset();
+    loop.rearm();
   },
   onChangeColor: () => void chooseSetup(),
 });
@@ -100,6 +131,7 @@ const loop = new BoardLoop<Frame>({
   stable: (f, c) => stability.push(f, c),
   onStableGrid: (g) => session.onStableGrid(g),
   smoother: new CornerSmoother(),
+  resetStable: () => stability.reset(),
 });
 
 // ---------- Corrección ----------
@@ -110,14 +142,16 @@ function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['
   const token = ++pickToken;
   const s = session;
   picking = true;
+  loop.freeze(true); // la sesión sigue en needs-correction hasta que el usuario conteste
   boardRoot.hidden = false;
   correctionBar.hidden = false;
   board.render(s.fen, undefined, player === 'b'); // fija la orientación que usará pickMove
   void board.pickMove(s.fen, candidates.slice(0, 3)).then((moves) => {
     if (token !== pickToken) return;
     picking = false;
+    loop.freeze(false);
     correctionBar.hidden = true;
-    void loop.exclusive(() => s.applyCorrection(moves));
+    void loop.exclusive(() => s.applyCorrection(moves)).then(() => loop.rearm());
   });
 }
 
@@ -125,6 +159,7 @@ function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['
 function cancelPick(): void {
   pickToken++;
   picking = false;
+  loop.freeze(false);
   correctionBar.hidden = true;
   board = new MiniBoard(boardRoot);
 }
@@ -134,12 +169,13 @@ correctionBar.querySelector('button')!.onclick = () => {
   const s = session;
   cancelPick();
   // applyCorrection([]) no aplica ninguna jugada y vuelve al turno actual (rival o tú).
-  void loop.exclusive(() => s.applyCorrection([]));
+  void loop.exclusive(() => s.applyCorrection([])).then(() => loop.rearm());
 };
 
 function onState(st: SessionState): void {
   status.show(st);
   canvas.classList.toggle('is-editable', st.s === 'waiting-start');
+  loop.setAutoUnpin(st.s !== 'waiting-start');
   if (st.s === 'needs-correction') {
     if (!picking) openPick(st.candidates);
     return;
@@ -171,6 +207,8 @@ async function chooseSetup(): Promise<void> {
   }
   loop.unpin();
   newSession();
+  loop.rearm();
+  setHint(GLARE_HINT, false);
   paused = false;
 }
 
@@ -293,21 +331,64 @@ canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
 
 // ---------- Bucle ----------
-function onFrame(): void {
+const watchdog = new FrameWatchdog();
+/** Generación de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
+let chain = 0;
+
+function onFrame(gen: number): void {
+  if (gen !== chain) return;
+  watchdog.frame(performance.now());
   if (!paused && dragIndex < 0) {
     const frame = grabFrame();
     if (frame) {
       const r = loop.step(frame);
       status.showAngleHint(r.corners !== null && !angleOk(r.corners));
+      if (r.event === 'obstructed') setHint(GLARE_HINT, true);
+      else if (r.event === 'grid' || r.event === 'lost') setHint(GLARE_HINT, false);
     }
   }
   draw();
-  scheduleFrame();
+  scheduleFrame(gen);
 }
 
-function scheduleFrame(): void {
-  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(() => onFrame());
-  else requestAnimationFrame(() => onFrame());
+function scheduleFrame(gen: number): void {
+  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(() => onFrame(gen));
+  else requestAnimationFrame(() => onFrame(gen));
+}
+
+/** Empieza (o relanza) la cadena de fotogramas; la anterior queda muerta. */
+function restartChain(): void {
+  chain++;
+  void video.play().catch(() => {});
+  scheduleFrame(chain);
+}
+
+const camera = new CameraKeeper(video, {
+  onReconnecting: () => {
+    setHint(RECONNECTING, true);
+    watchdog.pause();
+  },
+  onReconnected: () => {
+    setHint(RECONNECTING, false);
+    clearError('No se pudo abrir la cámara');
+    loop.rearm();
+    restartChain();
+  },
+  onError: (err) => {
+    console.error(err);
+    setHint(RECONNECTING, false);
+    showError('No se pudo abrir la cámara');
+  },
+});
+
+/** Vigilante en cada rAF: si no llegan fotogramas, relanza la cadena o reabre la cámara. */
+function watch(): void {
+  if (document.visibilityState === 'visible') {
+    const action = watchdog.check(performance.now());
+    if (action === 'kick') restartChain();
+    else if (action === 'restart') void camera.restart();
+  }
+  requestAnimationFrame(watch);
 }
 
 // ---------- Arranque ----------
@@ -315,7 +396,7 @@ async function main(): Promise<void> {
   await chooseSetup();
   paused = true;
   try {
-    await startCamera(video);
+    await camera.start();
   } catch (err) {
     console.error(err);
     showError('No se pudo abrir la cámara');
@@ -324,7 +405,8 @@ async function main(): Promise<void> {
   const [cvOk] = await Promise.all([cvReady, engineReady]);
   if (!cvOk) return;
   paused = false;
-  scheduleFrame();
+  restartChain();
+  requestAnimationFrame(watch);
 }
 
 void main();

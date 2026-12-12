@@ -61,6 +61,14 @@ body {
   font: 600 1rem/1.35 system-ui, sans-serif;
 }
 
+.app-hint {
+  margin: 0;
+  padding: 6px max(10px, env(safe-area-inset-left));
+  background: #fff4c2;
+  color: #4a3b00;
+  font: 600 0.95rem/1.35 system-ui, sans-serif;
+}
+
 .app-setup {
   position: fixed;
   inset: 0;
@@ -73,6 +81,7 @@ body {
 
 .app-setup[hidden],
 .app-error[hidden],
+.app-hint[hidden],
 .app-board[hidden],
 .app-correction[hidden] {
   display: none;

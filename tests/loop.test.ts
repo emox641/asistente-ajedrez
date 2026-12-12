@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BoardLoop, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { BoardLoop, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import type { Engine, UciMove } from '../src/types';
 import type { Corners, GridObservation } from '../src/types';
 
 const C: Corners = [{ x: 10, y: 10 }, { x: 110, y: 10 }, { x: 110, y: 110 }, { x: 10, y: 110 }];
@@ -20,6 +21,7 @@ function deferred() {
 
 function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confident?: number } = {}) {
   let stable = false;
+  let clock = 0;
   const calls: (GridObservation | null)[] = [];
   let pending: ReturnType<typeof deferred> | null = null;
   const deps = {
@@ -31,6 +33,8 @@ function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confid
       return pending ? pending.promise : Promise.resolve();
     }),
     smoother: { push: vi.fn((c: Corners) => c), reset: vi.fn() },
+    resetStable: vi.fn(),
+    now: () => clock,
   };
   const loop = new BoardLoop<number>(deps);
   return {
@@ -38,6 +42,7 @@ function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confid
     deps,
     calls,
     setStable: (v: boolean) => (stable = v),
+    setNow: (ms: number) => (clock = ms),
     block: () => (pending = deferred()),
     release: async () => {
       const p = pending!;
@@ -74,14 +79,55 @@ describe('BoardLoop', () => {
     expect(t.calls).toHaveLength(2);
   });
 
-  it('salta los fotogramas obstruidos (menos de 48 casillas seguras) sin reintentar en el mismo periodo', () => {
-    const t = setup({ confident: 47 });
+  it('salta los fotogramas obstruidos (menos de 48 casillas seguras) y vuelve a muestrear cada segundo', () => {
+    let confident = 47;
+    const t = setup();
+    t.deps.sample.mockImplementation(() => grid(confident));
     t.setStable(true);
     const r = t.loop.step(0);
-    t.loop.step(1);
     expect(r.event).toBe('obstructed');
-    expect(t.calls).toHaveLength(0);
+    t.setNow(GATED_RETRY_MS - 1);
+    expect(t.loop.step(1).event).toBeNull();
     expect(t.deps.sample).toHaveBeenCalledTimes(1);
+    t.setNow(GATED_RETRY_MS);
+    expect(t.loop.step(2).event).toBe('obstructed');
+    expect(t.deps.sample).toHaveBeenCalledTimes(2);
+    expect(t.calls).toHaveLength(0);
+    confident = 64; // el reflejo desaparece sin que nada se mueva
+    t.setNow(2 * GATED_RETRY_MS);
+    expect(t.loop.step(3).event).toBe('grid');
+    expect(t.calls).toHaveLength(1);
+    t.setNow(5 * GATED_RETRY_MS);
+    t.loop.step(4);
+    expect(t.calls).toHaveLength(1); // aceptada: no se repite en el mismo periodo
+  });
+
+  it('rearm vuelve a enviar la rejilla del periodo estable y reinicia la estabilidad', async () => {
+    const t = setup();
+    t.setStable(true);
+    t.loop.step(0);
+    t.loop.step(1);
+    expect(t.calls).toHaveLength(1);
+    await tick();
+    t.loop.rearm();
+    expect(t.deps.resetStable).toHaveBeenCalledTimes(1);
+    t.loop.step(2);
+    expect(t.calls).toHaveLength(2);
+  });
+
+  it('congelado (corrección abierta) no detecta ni da el tablero por perdido', () => {
+    const t = setup({ detect: () => null });
+    t.loop.step(0);
+    t.loop.freeze(true);
+    for (let i = 0; i < LOST_FRAMES * 3; i++) {
+      const r = t.loop.step(i);
+      expect(r.event).toBeNull();
+    }
+    expect(t.deps.detect).toHaveBeenCalledTimes(1); // solo el primer paso
+    expect(t.calls).toHaveLength(0);
+    t.loop.freeze(false);
+    for (let i = 0; i < LOST_FRAMES; i++) t.loop.step(i);
+    expect(t.calls).toEqual([null]);
   });
 
   it('descarta la rejilla estable mientras otra se procesa y la sirve al terminar si sigue estable', async () => {
@@ -167,19 +213,48 @@ describe('BoardLoop', () => {
     expect(t.calls[1]).toBeNull();
   });
 
-  it('las esquinas fijadas a mano se usan como prev y nunca se pierden', () => {
+  it(`las esquinas fijadas se usan como prev; tras ${LOST_FRAMES} fallos el tablero se pierde y se sueltan`, () => {
     const pinned = shift(C, 7);
-    const t = setup({ detect: () => null });
+    let found: Corners | null = null;
+    const t = setup({ detect: () => found });
     t.loop.pin(pinned);
     expect(t.loop.corners).toEqual(pinned);
-    for (let i = 0; i < LOST_FRAMES * 2; i++) t.loop.step(i);
+    for (let i = 0; i < LOST_FRAMES - 1; i++) t.loop.step(i);
     expect(t.deps.detect.mock.calls.every((c) => c[1] !== null)).toBe(true);
     expect(t.deps.detect.mock.calls[0][1]).toEqual(pinned);
     expect(t.loop.corners).toEqual(pinned);
     expect(t.calls).toHaveLength(0);
-    t.loop.unpin();
+    t.loop.step(LOST_FRAMES);
+    expect(t.calls).toEqual([null]);
+    expect(t.loop.corners).toBeNull();
+    expect(t.loop.isPinned).toBe(false);
+    // Re-adquisición normal (sin prev).
+    found = shift(C, 40);
+    t.deps.detect.mockClear();
+    t.loop.step(100);
+    expect(t.deps.detect).toHaveBeenCalledWith(100, null);
+    expect(t.loop.corners).toEqual(shift(C, 40));
+  });
+
+  it('una detección rechazada por la tolerancia cuenta como fallo', () => {
+    const t = setup({ detect: () => shift(C, 30) });
+    t.loop.pin(C);
     for (let i = 0; i < LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toEqual([null]);
+    expect(t.loop.isPinned).toBe(false);
+  });
+
+  it('fuera de waiting-start suelta las esquinas en cuanto una detección coincide', () => {
+    let next: Corners = shift(C, 30);
+    const t = setup({ detect: () => next });
+    t.loop.pin(C);
+    t.loop.setAutoUnpin(true);
+    t.loop.step(0);
+    expect(t.loop.isPinned).toBe(true); // no coincide: sigue fijada
+    next = shift(C, 1);
+    t.loop.step(1);
+    expect(t.loop.isPinned).toBe(false);
+    expect(t.loop.corners).toEqual(shift(C, 1));
   });
 
   it('con esquinas fijadas sigue el pulso pero no salta a otro cuadrilátero', () => {
@@ -225,5 +300,102 @@ describe('BoardLoop', () => {
     await done;
     expect(order).toEqual(['correction']);
     expect(t.loop.busy).toBe(false);
+  });
+});
+
+describe('GuardedEngine', () => {
+  const move: UciMove = { from: 'e2', to: 'e4' };
+  function fakeEngine() {
+    return {
+      init: vi.fn<() => Promise<void>>(() => Promise.resolve()),
+      bestMove: vi.fn<(f: string, t: number) => Promise<UciMove>>(() => Promise.resolve(move)),
+      stop: vi.fn(),
+    } satisfies Engine;
+  }
+  function guard(inner: ReturnType<typeof fakeEngine>) {
+    const events: string[] = [];
+    const g = new GuardedEngine(inner, {
+      onFailure: () => events.push('failure'),
+      onRecovered: () => events.push('recovered'),
+      onDead: () => events.push('dead'),
+    });
+    return { g, events };
+  }
+
+  it('deja pasar las búsquedas correctas', async () => {
+    const inner = fakeEngine();
+    const { g, events } = guard(inner);
+    await expect(g.bestMove('fen', 100)).resolves.toEqual(move);
+    expect(events).toEqual([]);
+  });
+
+  it('si una búsqueda falla, reinicia el motor una vez y avisa al recuperarse', async () => {
+    const inner = fakeEngine();
+    inner.bestMove.mockRejectedValueOnce(new Error('worker died'));
+    const { g, events } = guard(inner);
+    await expect(g.bestMove('fen', 100)).rejects.toThrow('worker died');
+    await tick();
+    expect(inner.init).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['failure', 'recovered']);
+  });
+
+  it('si el reinicio falla, avisa de que el motor no está disponible', async () => {
+    const inner = fakeEngine();
+    inner.bestMove.mockRejectedValue(new Error('worker died'));
+    inner.init.mockRejectedValue(new Error('no wasm'));
+    const { g, events } = guard(inner);
+    await expect(g.bestMove('fen', 100)).rejects.toThrow();
+    await tick();
+    expect(events).toEqual(['failure', 'dead']);
+  });
+
+  it('si vuelve a fallar justo después de recuperarse, no reintenta en bucle', async () => {
+    const inner = fakeEngine();
+    inner.bestMove.mockRejectedValue(new Error('worker died'));
+    const { g, events } = guard(inner);
+    await expect(g.bestMove('fen', 100)).rejects.toThrow();
+    await tick();
+    await expect(g.bestMove('fen', 100)).rejects.toThrow();
+    await tick();
+    expect(inner.init).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(['failure', 'recovered', 'failure', 'dead']);
+    // Una búsqueda correcta rearma la recuperación.
+    inner.bestMove.mockResolvedValueOnce(move);
+    await g.bestMove('fen', 100);
+    inner.bestMove.mockRejectedValueOnce(new Error('again'));
+    await expect(g.bestMove('fen', 100)).rejects.toThrow();
+    await tick();
+    expect(inner.init).toHaveBeenCalledTimes(2);
+  });
+
+  it('una búsqueda detenida por la sesión no es un fallo', async () => {
+    const inner = fakeEngine();
+    let reject!: (e: Error) => void;
+    inner.bestMove.mockImplementation(() => new Promise((_, r) => (reject = r)));
+    inner.stop.mockImplementation(() => reject(new Error('Search stopped')));
+    const { g, events } = guard(inner);
+    const p = g.bestMove('fen', 100);
+    g.stop();
+    await expect(p).rejects.toThrow('Search stopped');
+    await tick();
+    expect(inner.init).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it('una búsqueda que no responde se da por fallida (nunca "Pensando…" para siempre)', async () => {
+    vi.useFakeTimers();
+    try {
+      const inner = fakeEngine();
+      inner.bestMove.mockImplementation(() => new Promise(() => {}));
+      const { g, events } = guard(inner);
+      const p = g.bestMove('fen', 1000);
+      const caught = p.catch((e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(1000 + 5000);
+      expect(await caught).toMatch(/no respondió/);
+      expect(inner.stop).toHaveBeenCalled();
+      expect(events[0]).toBe('failure');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

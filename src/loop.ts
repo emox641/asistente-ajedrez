@@ -1,4 +1,4 @@
-import type { Corners, GridObservation } from './types';
+import type { Corners, Engine, GridObservation, UciMove } from './types';
 
 /** Confianza mínima para contar una casilla como bien vista. */
 export const CONFIDENT = 0.5;
@@ -12,6 +12,8 @@ export const LOST_FRAMES = 10;
  * otro cuadrilátero cercano (p. ej. el marco exterior que el usuario acaba de corregir).
  */
 export const PIN_SNAP_CELLS = 0.2;
+/** Con un periodo estable pero obstruido (reflejo), se vuelve a muestrear cada tanto. */
+export const GATED_RETRY_MS = 1000;
 
 export function isObstructed(grid: GridObservation): boolean {
   let n = 0;
@@ -27,6 +29,10 @@ export interface LoopDeps<F> {
   stable(frame: F, corners: Corners | null): boolean;
   onStableGrid(grid: GridObservation | null): Promise<void>;
   smoother: { push(c: Corners): Corners; reset(): void };
+  /** Reinicia el detector de estabilidad (StabilityDetector.reset). */
+  resetStable?(): void;
+  /** Reloj en ms (performance.now por defecto). */
+  now?(): number;
 }
 
 export type StepEvent =
@@ -51,12 +57,18 @@ export interface StepResult {
  *   vez y se reinicia el suavizado.
  * - Esquinas fijadas a mano: son el `prev` del seguimiento. Solo se acepta una detección que
  *   quede a menos de 0.2 casillas de las esquinas actuales (sigue el pulso, no salta a otro
- *   cuadrilátero); si no, se mantienen. Fijadas, el tablero nunca se da por perdido.
+ *   cuadrilátero); si no, se mantienen y cuenta como fallo. Tras 10 fallos el tablero se da
+ *   por perdido igual que sin fijar y se sueltan. Con `setAutoUnpin(true)` (la partida ya
+ *   empezó) se sueltan en cuanto una detección coincide.
+ * - Congelado (`freeze(true)`, p. ej. con una corrección abierta) no se detecta nada ni se
+ *   cuenta ningún fallo.
  * - Estabilidad: `onStableGrid` solo una vez por periodo estable (en la transición), y nunca
  *   dos llamadas a la sesión a la vez. Un periodo que llega con una llamada en curso no se
  *   da por servido: se atiende en el primer fotograma estable tras terminarla.
  * - Puerta de inferencia: si la rejilla tiene menos de 48 casillas con confianza ≥ 0.5 no se
- *   llama a la sesión (el periodo cuenta como servido).
+ *   llama a la sesión; mientras siga estable se vuelve a muestrear cada segundo.
+ * - `rearm()`: el periodo estable actual vuelve a contar como no servido y se reinicia la
+ *   estabilidad (tras Reiniciar, Cambiar color, "No se movió nada" o un fallo del motor).
  */
 export class BoardLoop<F> {
   private _corners: Corners | null = null;
@@ -65,6 +77,10 @@ export class BoardLoop<F> {
   private lostReported = false;
   private lostPending = false;
   private served = false;
+  /** Momento a partir del cual se vuelve a muestrear un periodo obstruido (null = no). */
+  private retryAt: number | null = null;
+  private frozen = false;
+  private autoUnpin = false;
   private inFlight = 0;
   private tail: Promise<void> = Promise.resolve();
 
@@ -98,13 +114,32 @@ export class BoardLoop<F> {
     this.pinned = null;
   }
 
+  /** Suelta las esquinas fijadas en cuanto una detección coincida (fuera de waiting-start). */
+  setAutoUnpin(on: boolean): void {
+    this.autoUnpin = on;
+  }
+
+  /** Congela el bucle: `step` no detecta, no cuenta fallos ni llama a la sesión. */
+  freeze(on: boolean): void {
+    this.frozen = on;
+  }
+
+  /** El periodo estable actual vuelve a servirse y la estabilidad empieza de cero. */
+  rearm(): void {
+    this.served = false;
+    this.retryAt = null;
+    this.deps.resetStable?.();
+  }
+
   step(frame: F): StepResult {
     const { deps } = this;
+    if (this.frozen) return { corners: this._corners, stable: false, event: null };
     let event: StepEvent = null;
     const prev = this._corners ?? this.pinned;
     let raw = deps.detect(frame, prev);
     if (this.pinned) {
       if (raw && prev && maxShift(raw, prev) > PIN_SNAP_CELLS * cellSize(prev)) raw = null;
+      else if (raw && this.autoUnpin) this.pinned = null; // el seguimiento normal ya lo encuentra
     } else if (!raw && prev) {
       raw = deps.detect(frame, null); // re-adquisición
     }
@@ -113,12 +148,12 @@ export class BoardLoop<F> {
       this.misses = 0;
       this.lostReported = false;
       this._corners = deps.smoother.push(raw);
-    } else if (this.pinned) {
-      this._corners = this._corners ?? this.pinned;
     } else {
       this.misses++;
+      if (this.pinned) this._corners = this._corners ?? this.pinned;
       if (this.misses >= LOST_FRAMES && !this.lostReported) {
         this.lostReported = true;
+        this.pinned = null; // vuelve la re-adquisición normal
         this._corners = null;
         deps.smoother.reset();
         this.reportLost();
@@ -129,14 +164,20 @@ export class BoardLoop<F> {
     const stable = deps.stable(frame, this._corners);
     if (!stable || !this._corners) {
       this.served = false;
+      this.retryAt = null;
       return { corners: this._corners, stable: false, event };
     }
-    if (this.served) return { corners: this._corners, stable, event };
+    const now = this.now();
+    if (this.served && !(this.retryAt !== null && now >= this.retryAt)) return { corners: this._corners, stable, event };
     if (this.busy) return { corners: this._corners, stable, event: 'busy' };
 
     this.served = true;
     const grid = deps.sample(frame, this._corners);
-    if (isObstructed(grid)) return { corners: this._corners, stable, event: 'obstructed' };
+    if (isObstructed(grid)) {
+      this.retryAt = now + GATED_RETRY_MS;
+      return { corners: this._corners, stable, event: 'obstructed' };
+    }
+    this.retryAt = null;
     void this.exclusive(() => deps.onStableGrid(grid));
     return { corners: this._corners, stable, event: 'grid' };
   }
@@ -155,6 +196,10 @@ export class BoardLoop<F> {
       this.flushLost();
     });
     return this.tail;
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : performance.now();
   }
 
   private reportLost(): void {
@@ -189,4 +234,104 @@ function cellSize(c: Corners): number {
   let sum = 0;
   for (let i = 0; i < 4; i++) sum += Math.hypot(c[(i + 1) % 4].x - c[i].x, c[(i + 1) % 4].y - c[i].y);
   return sum / 4 / 8;
+}
+
+/** Margen sobre `movetimeMs` tras el que una búsqueda sin respuesta se da por fallida. */
+export const SEARCH_GRACE_MS = 5000;
+
+export interface EngineGuardHooks {
+  /** Una búsqueda falló (no detenida por la sesión): se intenta reiniciar el motor. */
+  onFailure(): void;
+  /** El motor se reinició bien: la sesión puede volver a pedir la jugada. */
+  onRecovered(): void;
+  /** El motor no se pudo reiniciar (o vuelve a fallar enseguida). */
+  onDead(): void;
+}
+
+/**
+ * Envoltorio del motor que pasa a GameSession. GameSession, si `bestMove` falla, se queda
+ * en 'thinking' hasta la siguiente observación sin cambios; aquí se detecta ese fallo (o una
+ * búsqueda que no responde en `movetimeMs` + 5 s), se llama a `init()` una vez y se avisa:
+ * `onRecovered` (main rearma el bucle para que la sesión reintente) u `onDead` (main muestra
+ * "No se pudo cargar el motor"). Si falla otra vez antes de una búsqueda correcta no se
+ * reinicia de nuevo (evita un bucle): `onDead`. Las búsquedas detenidas con `stop()` no son
+ * fallos.
+ */
+export class GuardedEngine implements Engine {
+  private stopped = new Set<number>();
+  private seq = 0;
+  private current = 0;
+  private recovering = false;
+  /** Ya se reinició tras el último éxito: un nuevo fallo es definitivo. */
+  private retried = false;
+
+  constructor(
+    private readonly inner: Engine,
+    private readonly hooks: EngineGuardHooks,
+  ) {}
+
+  init(): Promise<void> {
+    return this.inner.init();
+  }
+
+  stop(): void {
+    if (this.current) this.stopped.add(this.current);
+    this.inner.stop();
+  }
+
+  bestMove(fen: string, movetimeMs: number): Promise<UciMove> {
+    const id = ++this.seq;
+    this.current = id;
+    return new Promise<UciMove>((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        this.inner.stop();
+        this.fail(id);
+        reject(new Error('El motor no respondió'));
+      }, movetimeMs + SEARCH_GRACE_MS);
+      this.inner.bestMove(fen, movetimeMs).then(
+        (move) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          this.retried = false;
+          resolve(move);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (!this.stopped.has(id)) this.fail(id);
+          reject(err);
+        },
+      ).finally(() => {
+        this.stopped.delete(id);
+        if (this.current === id) this.current = 0;
+      });
+    });
+  }
+
+  private fail(id: number): void {
+    this.stopped.delete(id);
+    this.hooks.onFailure();
+    if (this.recovering) return;
+    if (this.retried) {
+      this.hooks.onDead();
+      return;
+    }
+    this.retried = true;
+    this.recovering = true;
+    this.inner.init().then(
+      () => {
+        this.recovering = false;
+        this.hooks.onRecovered();
+      },
+      () => {
+        this.recovering = false;
+        this.hooks.onDead();
+      },
+    );
+  }
 }
