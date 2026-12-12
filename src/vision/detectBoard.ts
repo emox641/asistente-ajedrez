@@ -1,6 +1,6 @@
 import type { Corners, Point } from '../types';
 import type { Frame } from './frame';
-import { getCv, matFromFrame, type CV } from './cv';
+import { MatScope, getCv, matFromFrame, type CV } from './cv';
 import { homographyFromCorners } from './homography';
 
 /** Sin `prev`, el cuadrilátero debe cubrir más de este fragmento de la imagen. */
@@ -53,15 +53,16 @@ export function boardCandidates(frame: Frame, prev: Corners | null): BoardCandid
   const diag = Math.hypot(frame.width, frame.height);
   const minArea = prev ? 0.5 * polygonArea(prev) : MIN_AREA_FRACTION * imgArea;
 
-  const rgba = matFromFrame(cv, frame);
-  const gray = new cv.Mat();
-  const blurred = new cv.Mat();
-  const edges = new cv.Mat();
-  const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
-  const contours = new cv.MatVector();
-  const hierarchy = new cv.Mat();
   const candidates: BoardCandidate[] = [];
+  const scope = new MatScope();
   try {
+    const rgba = matFromFrame(cv, frame, scope);
+    const gray = scope.add(new cv.Mat());
+    const blurred = scope.add(new cv.Mat());
+    const edges = scope.add(new cv.Mat());
+    const kernel = scope.add(cv.Mat.ones(3, 3, cv.CV_8U));
+    const contours = scope.add(new cv.MatVector());
+    const hierarchy = scope.add(new cv.Mat());
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
     cv.Canny(blurred, edges, 50, 150);
@@ -69,8 +70,9 @@ export function boardCandidates(frame: Frame, prev: Corners | null): BoardCandid
     cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
 
     for (let i = 0; i < contours.size(); i++) {
-      const cnt = contours.get(i);
+      const each = new MatScope();
       try {
+        const cnt = each.add(contours.get(i));
         const box = cv.boundingRect(cnt);
         if (box.width * box.height < minArea) continue;
         const quad = quadFromContour(cv, cnt);
@@ -83,21 +85,22 @@ export function boardCandidates(frame: Frame, prev: Corners | null): BoardCandid
         if (prev && maxCornerShift(refined, prev) > TRACK_MAX_SHIFT * diag) continue;
         candidates.push({ corners: refined, area: polygonArea(refined), score: 0 });
       } finally {
-        cnt.delete();
+        each.release();
       }
     }
     for (const c of candidates) c.score = checkerScore(cv, gray, c.corners);
   } finally {
-    for (const m of [rgba, gray, blurred, edges, kernel, contours, hierarchy]) m.delete();
+    scope.release();
   }
   return candidates;
 }
 
 /** Envolvente convexa del contorno reducida a 4 vértices (o null si no se deja). */
 function quadFromContour(cv: CV, cnt: any): Corners | null {
-  const hull = new cv.Mat();
-  const approx = new cv.Mat();
+  const scope = new MatScope();
   try {
+    const hull = scope.add(new cv.Mat());
+    const approx = scope.add(new cv.Mat());
     cv.convexHull(cnt, hull, false, true);
     const peri = cv.arcLength(hull, true);
     for (let eps = 0.02; eps <= 0.1; eps += 0.01) {
@@ -111,8 +114,7 @@ function quadFromContour(cv: CV, cnt: any): Corners | null {
     }
     return null;
   } finally {
-    hull.delete();
-    approx.delete();
+    scope.release();
   }
 }
 
@@ -209,15 +211,15 @@ function checkerScore(cv: CV, gray: any, c: Corners): number {
     h[3] * k, h[4] * k, (h[3] + h[4]) * 0.5 * k + h[5],
     h[6] * k, h[7] * k, (h[6] + h[7]) * 0.5 * k + h[8],
   ];
-  const m = cv.matFromArray(3, 3, cv.CV_64F, inv);
-  const rect = new cv.Mat();
+  const scope = new MatScope();
   let data: Uint8Array;
   try {
+    const m = scope.add(cv.matFromArray(3, 3, cv.CV_64F, inv));
+    const rect = scope.add(new cv.Mat());
     cv.warpPerspective(gray, rect, m, new cv.Size(N, N), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE);
     data = new Uint8Array(rect.data);
   } finally {
-    m.delete();
-    rect.delete();
+    scope.release();
   }
   const lum: number[] = [];
   for (let row = 0; row < 8; row++) {

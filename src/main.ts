@@ -1,14 +1,18 @@
 import './ui/styles.css';
 import './app.css';
+import { Chess } from 'chess.js';
+import type { UciMove } from './types';
 import { CameraKeeper, FrameWatchdog } from './camera';
 import { StockfishEngine } from './engine/StockfishEngine';
+import { STOCKFISH_NPM_VERSION } from './engine/version';
 import { GameSession, type SessionState } from './game/GameSession';
-import { BoardLoop, boardPresentAt, trackPin, GuardedEngine } from './loop';
+import { BoardLoop, afterStep, boardPresentAt, forwardGrid, trackPin, GuardedEngine } from './loop';
 import { CornerSmoother } from './overlay/CornerSmoother';
 import { drawGrid, drawHandles, drawOverlay, nearestCorner } from './overlay/drawOverlay';
 import { fitTransform, toFrame, type FitTransform } from './overlay/viewport';
 import type { Color, Corners, Mode } from './types';
 import { MiniBoard } from './ui/miniBoard';
+import { choosePromotion } from './ui/promotionPicker';
 import { showSetup } from './ui/setupScreen';
 import { StatusBar } from './ui/statusBar';
 import { loadCv } from './vision/cv';
@@ -34,12 +38,25 @@ app.innerHTML = `
     </div>
     <div class="app-panel">
       <p class="app-error" role="alert" hidden></p>
+      <p class="app-engine" role="status" hidden></p>
+      <button type="button" class="app-engine-retry" hidden>Reintentar la carga del motor</button>
       <div class="app-status"></div>
+      <div class="app-decision" aria-live="polite"></div>
       <p class="app-hint" role="status" hidden></p>
       <div class="app-correction chess-panel chess-actions" hidden>
         <button type="button">No se movió nada</button>
       </div>
       <div class="app-board" hidden></div>
+      <details class="app-about">
+        <summary>Acerca de</summary>
+        <p>Motor: Stockfish 19 (GPL-3.0), paquete npm <code>stockfish</code> ${STOCKFISH_NPM_VERSION} (Stockfish.js).</p>
+        <ul>
+          <li><a href="https://github.com/official-stockfish/Stockfish" target="_blank" rel="noopener">Stockfish (código fuente)</a></li>
+          <li><a href="https://github.com/nmrugg/stockfish.js" target="_blank" rel="noopener">Stockfish.js (código fuente de la versión para el navegador)</a></li>
+          <li><a href="https://www.npmjs.com/package/stockfish/v/${STOCKFISH_NPM_VERSION}" target="_blank" rel="noopener">Paquete npm stockfish ${STOCKFISH_NPM_VERSION}</a></li>
+          <li><a href="/engine/Copying.txt" target="_blank">Licencia (GPL-3.0)</a></li>
+        </ul>
+      </details>
     </div>
     <div class="app-setup"></div>
   </div>`;
@@ -52,6 +69,9 @@ const hintEl = $<HTMLParagraphElement>('.app-hint');
 const correctionBar = $<HTMLDivElement>('.app-correction');
 const boardRoot = $<HTMLDivElement>('.app-board');
 const setupRoot = $<HTMLDivElement>('.app-setup');
+const decision = $<HTMLDivElement>('.app-decision');
+const engineStatus = $<HTMLParagraphElement>('.app-engine');
+const engineRetry = $<HTMLButtonElement>('.app-engine-retry');
 
 const errors = new Set<string>();
 function renderErrors(): void {
@@ -79,24 +99,65 @@ const GLARE_HINT = 'Hay un reflejo o algo tapa el tablero';
 const RECONNECTING = 'Reconectando la cámara…';
 
 // ---------- Motor y visión (se cargan mientras el usuario elige) ----------
-const stockfish = new StockfishEngine();
-// Lo que recibe GameSession: si una búsqueda falla o no responde, reinicia el motor una vez;
-// así nunca se queda en "Pensando…" sin aviso.
+/** Sin progreso de descarga durante este tiempo se ofrece reintentar (la descarga sigue). */
+const ENGINE_STALL_MS = 8000;
+let engineStall: ReturnType<typeof setTimeout> | undefined;
+function engineProgress(fraction: number): void {
+  clearTimeout(engineStall);
+  engineStatus.hidden = false;
+  engineStatus.textContent = `Descargando el motor… ${Math.round(fraction * 100)} %`;
+  engineRetry.hidden = true;
+  engineStall = setTimeout(() => {
+    engineStatus.textContent += ' (la descarga va lenta)';
+    engineRetry.hidden = false;
+  }, ENGINE_STALL_MS);
+}
+function engineReady(): void {
+  clearTimeout(engineStall);
+  engineStatus.hidden = true;
+  engineRetry.hidden = true;
+  clearError(ENGINE_ERROR);
+}
+function engineDead(): void {
+  clearTimeout(engineStall);
+  engineStatus.hidden = true;
+  engineRetry.hidden = false;
+  showError(ENGINE_ERROR);
+}
+const stockfish = new StockfishEngine({ onProgress: engineProgress });
+// Lo que recibe GameSession: si una búsqueda falla o no responde, descarta el worker y arranca
+// uno nuevo una vez; así nunca se queda en "Pensando…" sin aviso.
 const engine = new GuardedEngine(stockfish, {
   onRecovered: () => {
-    clearError(ENGINE_ERROR);
+    engineReady();
     loop.rearm(); // la sesión vuelve a pedir la jugada con la siguiente rejilla estable
   },
-  onDead: () => showError(ENGINE_ERROR),
+  onDead: engineDead,
 });
-const engineReady = stockfish.init().then(
-  () => true,
-  (err) => {
+let engineLoad = 0;
+async function loadEngine(): Promise<void> {
+  const id = ++engineLoad;
+  try {
+    await stockfish.init();
+    if (id !== engineLoad) return;
+    engineReady();
+    loop.rearm();
+  } catch (err) {
+    if (id !== engineLoad) return;
     console.error(err);
-    showError(ENGINE_ERROR);
-    return false;
-  },
-);
+    engineDead();
+  }
+}
+engineRetry.onclick = () => {
+  if (stockfish.ready) {
+    engineReady();
+    loop.rearm();
+    return;
+  }
+  stockfish.invalidate(); // descarta la carga atascada y empieza otra
+  void loadEngine();
+};
+void loadEngine();
 const cvReady = loadCv().then(
   () => true,
   (err) => {
@@ -115,86 +176,230 @@ let processingReady = false;
 
 const status = new StatusBar(statusRoot, {
   onUndo: () => {
+    closeModal();
     session.undo();
-    if (picking) dismissPick(); // Sin historial, undo no cambia el estado ni cierra el selector.
-    else loop.rearm();
+    onState(session.state);
+    loop.rearm();
   },
   onReset: () => {
+    closeModal();
     loop.unpin();
     session.reset();
     setHint(GLARE_HINT, false);
     loop.rearm();
   },
-  onChangeColor: () => void chooseSetup(),
+  onChangeColor: () => {
+    // Conserva la partida (posición, historial y orientación); solo cambia el color asistido.
+    closeModal();
+    player = player === 'w' ? 'b' : 'w';
+    void session.changePlayer(player);
+    onState(session.state);
+    loop.rearm();
+  },
 });
 let board = new MiniBoard(boardRoot);
 
 const stability = new StabilityDetector();
-const loop = new BoardLoop<Frame>({
+const loop: BoardLoop<Frame> = new BoardLoop<Frame>({
   detect: detectBoard,
   present: boardPresentAt,
   trackPin,
   sample: (f, c) => sampleSquares(f, c, mode),
   stable: (f, c) => stability.push(f, c),
-  onStableGrid: (g) => session.onStableGrid(g),
+  onStableGrid: forwardGrid(() => session, () => loop),
   smoother: new CornerSmoother(),
   resetStable: () => stability.reset(),
 });
 
-// ---------- Corrección ----------
-let pickToken = 0;
+// ---------- Decisiones del usuario (corrección, promoción, confirmación) ----------
+/** Hay un selector abierto: el bucle está congelado hasta que el usuario conteste o se cierre. */
 let picking = false;
+/** Se incrementa al abrir o cerrar un selector: las respuestas de uno ya cerrado se ignoran. */
+let pickToken = 0;
+
+function openModal(): number {
+  picking = true;
+  loop.freeze(true);
+  return ++pickToken;
+}
+
+/** Cierra cualquier selector abierto: MiniBoard no tiene cancelación, así que se rehace. */
+function closeModal(): void {
+  if (!picking) return;
+  pickToken++;
+  picking = false;
+  loop.freeze(false);
+  correctionBar.hidden = true;
+  decision.replaceChildren();
+  board = new MiniBoard(boardRoot);
+}
+
+function button(label: string, onClick: () => void): HTMLButtonElement {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = label;
+  b.onclick = onClick;
+  decision.append(b);
+  return b;
+}
+
+function note(text: string): void {
+  const p = document.createElement('p');
+  p.textContent = text;
+  decision.append(p);
+}
+
+/** Registra las jugadas elegidas por el usuario (en exclusiva con el bucle) y reanuda. */
+function finish(token: number, action: () => Promise<unknown>): void {
+  if (token !== pickToken) return;
+  closeModal();
+  void loop.exclusive(async () => { await action(); }).then(() => {
+    onState(session.state);
+    loop.rearm();
+  });
+}
+
+/** Pide la pieza de cada promoción de `moves` (dama preseleccionada) y luego `then(elegidas)`. */
+function withPromotions(token: number, moves: UciMove[], then: (moves: UciMove[]) => void): void {
+  if (!moves.some((m) => m.promotion)) {
+    then(moves);
+    return;
+  }
+  void choosePromotion(decision, moves).then((chosen) => {
+    if (token === pickToken) then(chosen);
+  });
+}
 
 function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['candidates']): void {
-  const token = ++pickToken;
+  const token = openModal();
   const s = session;
-  picking = true;
-  loop.freeze(true); // la sesión sigue en needs-correction hasta que el usuario conteste
   boardRoot.hidden = false;
   correctionBar.hidden = false;
   board.render(s.fen, undefined, player === 'b'); // fija la orientación que usará pickMove
   void board.pickMove(s.fen, candidates.slice(0, 3)).then((moves) => {
     if (token !== pickToken) return;
-    picking = false;
-    loop.freeze(false);
     correctionBar.hidden = true;
-    void loop.exclusive(() => s.applyCorrection(moves)).then(() => loop.rearm());
+    // Una candidata con promoción viene con dama: se pregunta la pieza antes de registrarla.
+    withPromotions(token, moves, (chosen) => finish(token, () => s.applyCorrection(chosen)));
   });
 }
 
-/** Cierra una corrección pendiente: MiniBoard no tiene cancelación, así que se rehace. */
-function cancelPick(): void {
-  pickToken++;
-  picking = false;
-  loop.freeze(false);
-  correctionBar.hidden = true;
-  board = new MiniBoard(boardRoot);
-}
-
-function dismissPick(): void {
+correctionBar.querySelector('button')!.onclick = () => {
   if (!picking) return;
   const s = session;
-  cancelPick();
   // applyCorrection([]) no aplica ninguna jugada y vuelve al turno actual (rival o tú).
-  void loop.exclusive(() => s.applyCorrection([])).then(() => loop.rearm());
+  finish(pickToken, () => s.applyCorrection([]));
+};
+
+function askPromotion(moves: UciMove[]): void {
+  const token = openModal();
+  const s = session;
+  withPromotions(token, moves, (chosen) => finish(token, () => s.applyCorrection(chosen)));
 }
-correctionBar.querySelector('button')!.onclick = dismissPick;
+
+function san(fen: string, moves: UciMove[]): string {
+  const c = new Chess(fen);
+  try {
+    return moves.map((m) => c.move(m).san).join(' ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Selector manual de jugadas desde la posición conocida. `continuity`: tras perder la
+ * continuidad (cualquier número de jugadas y el turno); si no, el tablero sin resolver (hasta 2).
+ */
+function manualLine(continuity: boolean): void {
+  const token = openModal();
+  const s = session;
+  const line: UciMove[] = [];
+  boardRoot.hidden = false;
+  const menu = (message = '') => {
+    if (token !== pickToken) return;
+    const preview = new Chess(s.fen);
+    for (const m of line) preview.move(m);
+    decision.replaceChildren();
+    board.render(preview.fen(), undefined, player === 'b');
+    note(line.length ? `Jugadas: ${san(s.fen, line)}` : 'Toca "Añadir jugada" por cada jugada que se hizo.');
+    if (message) note(message);
+    if (continuity || line.length < 2) {
+      button('Añadir jugada', () => {
+        decision.replaceChildren();
+        void board.pickMove(preview.fen()).then(([m]) => {
+          if (token !== pickToken) return;
+          line.push(m);
+          menu();
+        });
+      });
+    }
+    if (line.length) button('Quitar la última', () => { line.pop(); menu(); });
+    if (continuity) {
+      const confirmTurn = (turn: 'w' | 'b') => {
+        void loop.exclusive(async () => {
+          const ok = await s.confirmPosition(line, turn);
+          if (token !== pickToken) return;
+          if (ok) {
+            closeModal();
+            onState(s.state);
+            loop.rearm();
+          } else menu('Eso no coincide con lo que ve la cámara: revisa las jugadas.');
+        });
+      };
+      button('Juegan blancas', () => confirmTurn('w'));
+      button('Juegan negras', () => confirmTurn('b'));
+    } else {
+      button(line.length ? 'Confirmar jugadas' : 'No se movió nada', () => finish(token, () => s.applyCorrection(line)));
+    }
+    button('Cancelar', () => {
+      closeModal();
+      onState(s.state);
+      loop.rearm();
+    });
+  };
+  menu();
+}
+
+function confirmSeen(moves: UciMove[]): void {
+  const token = openModal();
+  const s = session;
+  withPromotions(token, moves, (chosen) => {
+    void loop.exclusive(async () => {
+      const ok = await s.confirmPosition(chosen);
+      if (token !== pickToken) return;
+      closeModal();
+      onState(s.state);
+      if (!ok) note('Eso no coincide con lo que ve la cámara: usa "Corregir".');
+      loop.rearm();
+    });
+  });
+}
 
 function onState(st: SessionState): void {
   status.show(st);
   canvas.classList.toggle('is-editable', st.s === 'waiting-start');
   loop.setAutoUnpin(st.s !== 'waiting-start');
-  if (st.s === 'needs-correction') {
-    if (!picking) openPick(st.candidates);
-    return;
+  if (picking) {
+    // El selector abierto sigue mientras la sesión espere esa respuesta.
+    if (st.s === 'needs-correction' || st.s === 'promotion' || st.s === 'confirm-position' || st.s === 'unresolved') return;
+    closeModal();
   }
-  if (picking) cancelPick();
+  decision.replaceChildren();
   boardRoot.hidden = st.s === 'waiting-start' || st.s === 'board-lost';
   board.render(session.fen, st.s === 'your-turn' ? st.best : undefined, player === 'b');
+  if (st.s === 'needs-correction') openPick(st.candidates);
+  else if (st.s === 'promotion') askPromotion(st.moves);
+  else if (st.s === 'confirm-position') {
+    if (st.moves.length) note(`La cámara ve: ${san(session.fen, st.moves)}`);
+    button('Correcto', () => confirmSeen(st.moves));
+    button('Corregir', () => manualLine(true));
+  } else if (st.s === 'unresolved' && st.correctable) {
+    button('Corregir', () => manualLine(false));
+  }
 }
 
-function newSession(): void {
-  const s = new GameSession(player, engine);
+function newSession(movetimeMs: number): void {
+  const s = new GameSession(player, engine, movetimeMs);
   s.onChange((st) => {
     if (s === session) onState(st);
   });
@@ -209,12 +414,7 @@ async function chooseSetup(): Promise<void> {
   setupRoot.hidden = true;
   player = choice.player;
   mode = choice.mode;
-  if (session) {
-    if (picking) cancelPick();
-    session.reset(); // detiene el motor si estaba pensando
-  }
-  loop.unpin();
-  newSession();
+  newSession(choice.movetimeMs);
   loop.rearm();
   setHint(GLARE_HINT, false);
   paused = false;
@@ -348,12 +548,21 @@ function onFrame(gen: number): void {
   if (gen !== chain) return;
   watchdog.frame(performance.now());
   if (processingReady && !paused && dragIndex < 0) {
-    const frame = grabFrame();
-    if (frame) {
-      const r = loop.step(frame);
-      status.showAngleHint(r.corners !== null && !angleOk(r.corners));
-      if (r.event === 'obstructed') setHint(GLARE_HINT, true);
-      else if (r.event === 'grid' || r.event === 'lost') setHint(GLARE_HINT, false);
+    try {
+      const frame = grabFrame();
+      if (frame) {
+        const r = loop.step(frame);
+        afterStep(session, r);
+        status.showAngleHint(r.corners !== null && !angleOk(r.corners));
+        if (r.event === 'obstructed') setHint(GLARE_HINT, true);
+        else if (r.event === 'grid' || r.event === 'lost') setHint(GLARE_HINT, false);
+      }
+    } catch (err) {
+      // Un fallo de visión (p. ej. de OpenCV) no es una pérdida de la cámara: se quita el
+      // consejo y se vuelve a intentar con el siguiente fotograma.
+      console.error(err);
+      session.invalidateVision();
+      loop.rearm();
     }
   }
   draw();
@@ -380,9 +589,21 @@ function restartChain(): void {
   scheduleFrame(chain);
 }
 
+/** La cámara se interrumpió (pestaña oculta, pista muda, reconexión, fotogramas parados). */
+function interruptCamera(): void {
+  if (!session) return;
+  session.interrupt(); // al volver hay que confirmar la posición y el turno
+  loop.rearm();
+  draw();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) interruptCamera();
+});
 const camera = new CameraKeeper(video, {
   onAttached: () => watchdog.watchFrames(performance.now()),
+  onInterrupted: interruptCamera,
   onReconnecting: () => {
+    interruptCamera();
     chain++;
     setHint(RECONNECTING, true);
     watchdog.pause();
@@ -406,7 +627,7 @@ const camera = new CameraKeeper(video, {
 function watch(): void {
   if (document.visibilityState === 'visible' && !camera.waitingForUnmute) {
     const action = watchdog.check(performance.now());
-    if (action === 'kick') restartChain();
+    if (action === 'kick') { interruptCamera(); restartChain(); }
     else if (action === 'restart') void camera.restart();
   }
   requestAnimationFrame(watch);
@@ -425,7 +646,7 @@ async function main(): Promise<void> {
     showError('No se pudo abrir la cámara');
     watchdog.armRetry(performance.now());
   }
-  [processingReady] = await Promise.all([cvReady, engineReady]);
+  processingReady = await cvReady;
 }
 
 void main();

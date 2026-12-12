@@ -34,6 +34,7 @@ export async function startCamera(video: HTMLVideoElement, onAttached?: () => vo
 
 export interface CameraKeeperHooks {
   onAttached?(): void;
+  onInterrupted?(): void;
   onReconnecting(): void;
   onReconnected(): void;
   onError(err: unknown): void;
@@ -132,6 +133,7 @@ export class CameraKeeper {
       track.addEventListener('ended', lost);
       track.addEventListener('mute', () => {
         if (!this.tracks.includes(track) || this.waitingForUnmute || this.doc.visibilityState !== 'visible') return;
+        this.hooks.onInterrupted?.();
         this.muteTimer = setTimeout(() => {
           this.muteTimer = null;
           lost();

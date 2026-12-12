@@ -1,4 +1,5 @@
 import type { VitePWAOptions } from 'vite-plugin-pwa';
+import { THREADED_ENGINE_CACHE } from './src/engine/version';
 
 export const pwaOptions = {
   registerType: 'autoUpdate',
@@ -21,13 +22,15 @@ export const pwaOptions = {
     ],
   },
   workbox: {
+    // Borra las cachés del motor de varios hilos de versiones anteriores (scripts/copy-engine.mjs).
+    importScripts: ['/engine/cache-cleanup.js'],
     maximumFileSizeToCacheInBytes: 120 * 1024 * 1024,
-    globPatterns: ['**/*.{html,js,css}', 'icons/*.png', 'engine/stockfish-19-single.wasm'],
+    globPatterns: ['**/*.{html,js,css}', 'icons/*.png', 'engine/stockfish-19-single.wasm', 'engine/Copying.txt'],
     globIgnores: ['engine/stockfish-19.js', 'engine/stockfish-19.wasm'],
     runtimeCaching: [{
       urlPattern: ({ sameOrigin, url }) => sameOrigin && /^\/engine\/stockfish-19\.(js|wasm)$/.test(url.pathname),
       handler: 'CacheFirst',
-      options: { cacheName: 'engine-threaded' },
+      options: { cacheName: THREADED_ENGINE_CACHE },
     }],
   },
 } satisfies Partial<VitePWAOptions>;

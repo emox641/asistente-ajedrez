@@ -1,6 +1,7 @@
 import { boardToGridCell, squareIdx } from '../game/boardGeometry';
 import { project } from '../vision/homography';
 import type { Corners, Orientation, Point, UciMove } from '../types';
+import { promotionNames } from '../types';
 
 /** Origen: verde translúcido. Destino: azul translúcido. */
 export const FROM_FILL = 'rgba(38, 188, 98, 0.45)';
@@ -44,6 +45,13 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, h: number[], move: Uc
   ctx.lineTo(b.x, b.y);
   ctx.lineTo(b.x - head * (ux + uy * 0.6), b.y - head * (uy - ux * 0.6));
   ctx.stroke();
+  if (move.promotion) {
+    // Una promoción menor no se distingue por origen y destino: se rotula la pieza.
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold ' + Math.max(10, cellPx * 0.3) + 'px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(promotionNames[move.promotion], b.x, b.y);
+  }
   ctx.restore();
 }
 

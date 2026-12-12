@@ -1,15 +1,16 @@
 /**
- * Reproduce una grabación (o una secuencia de fotogramas) por la tubería de visión y
- * de partida reales y mide cuántas jugadas de un PGN se siguen bien.
+ * Reproduce una grabación (o una secuencia de fotogramas) por la tubería de visión y de
+ * partida de la app y mide cuántas jugadas de un PGN se siguen bien.
  *
- *   npx tsx tools/replay.ts <video> <pgn> [--mode physical|screen] [--player w|b] [--fps 10]
+ *   npx tsx tools/replay.ts <video> <pgn> [--mode physical|screen] [--player w|b] [--fps 30]
  *
- * Tubería por fotograma (igual que la app): detectBoard (con re-captura con `null` si se
- * pierde el seguimiento) → suavizado EMA de las esquinas → StabilityDetector → al pasar a
- * estable, sampleSquares → puerta de confianza (≥ 48 casillas con confianza ≥ 0.5) →
- * GameSession.onStableGrid con un motor falso. Las jugadas del usuario son las del PGN: la
- * sesión sigue las dos bandas. Cuando la sesión pide corregir, se resuelve sola con las
- * jugadas verdaderas del PGN y se cuenta como "pedida para corregir".
+ * Cada fotograma pasa por el mismo BoardLoop que la app (detectBoard con re-captura,
+ * suavizado de esquinas, comprobación de presencia y de ángulo, seguimiento cuando falla el
+ * contorno, StabilityDetector, puerta de confianza con reintentos y transiciones estables) con
+ * un reloj a la cadencia de la cámara (30 fps por defecto) y GameSession con un motor falso.
+ * Las jugadas del usuario son las del PGN: la sesión sigue las dos bandas. Cuando la sesión
+ * pide intervenir (corregir, elegir promoción, confirmar la posición) se responde con la
+ * verdad del PGN y se cuenta aparte.
  */
 /// <reference types="node" />
 import { spawn, spawnSync } from 'node:child_process';
@@ -17,21 +18,18 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Chess } from 'chess.js';
-import type { Color, Corners, Engine, Mode, UciMove } from '../src/types';
+import type { Color, Engine, Mode, UciMove } from '../src/types';
 import type { Frame } from '../src/vision/frame';
 import { loadCv } from '../src/vision/cv';
 import { detectBoard } from '../src/vision/detectBoard';
 import { sampleSquares } from '../src/vision/sampleSquares';
 import { StabilityDetector } from '../src/vision/stability';
 import { GameSession } from '../src/game/GameSession';
+import { BoardLoop, afterStep, boardPresentAt, forwardGrid, trackPin } from '../src/loop';
+import { CornerSmoother } from '../src/overlay/CornerSmoother';
 
-/** Peso del fotograma nuevo en el suavizado de esquinas. */
-export const EMA_ALPHA = 0.4;
-/** Casillas con confianza ≥ 0.5 necesarias para fiarse de una rejilla. */
-export const GATE_MIN_CELLS = 48;
-export const GATE_MIN_CONFIDENCE = 0.5;
-/** Fotogramas sin tablero (con seguimiento previo) antes de buscarlo desde cero. */
-const REACQUIRE_AFTER = 3;
+/** Cadencia por defecto: la de la cámara del celular. */
+export const DEFAULT_FPS = 30;
 const FFMPEG_FALLBACK_DIR =
   'C:/Users/mocte/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.0.1-full_build/bin';
 
@@ -81,7 +79,7 @@ export interface ReplayOptions {
   player: Color;
   /** Limita el PGN a sus primeras N jugadas. */
   maxPlies?: number;
-  /** Ritmo de la tubería, solo informativo (se vuelca en el resultado). */
+  /** Cadencia de los fotogramas (reloj del bucle); 30 por defecto. */
   fps?: number;
 }
 
@@ -95,10 +93,16 @@ export interface ReplayResult {
   total: number;
   /** Jugadas aceptadas bien sin intervención. */
   correct: number;
-  /** Jugadas resueltas tras una petición de corrección. */
+  /** Jugadas resueltas tras una intervención (corrección o confirmación). */
   corrected: number;
-  /** Veces que la sesión pidió corregir. */
+  /** Veces que la sesión pidió corregir (elegir entre candidatas). */
   correctionsRequested: number;
+  /** Veces que la sesión pidió confirmar la posición tras perder la continuidad. */
+  confirmationsRequested: number;
+  /** Veces que la sesión pidió elegir la pieza de una promoción (siempre se pregunta). */
+  promotionPrompts: number;
+  /** Veces que el tablero quedó sin resolver tanto tiempo que se ofreció corregir a mano. */
+  unresolvedPrompts: number;
   /** Jugadas aceptadas que no eran las del PGN (lo crítico: debe ser 0). */
   acceptedWrong: number;
   /** Jugadas del PGN que al final no se detectaron. */
@@ -108,7 +112,7 @@ export interface ReplayResult {
   gateSkipped: number;
   fps: number;
   timing: { detect: StageStats; stability: StageStats; sample: StageStats; infer: StageStats };
-  /** Cronología de incidencias (aceptadas erróneas, correcciones, puerta). */
+  /** Cronología de incidencias (aceptadas erróneas, intervenciones, puerta). */
   events: string[];
 }
 
@@ -120,42 +124,69 @@ function stats(samples: number[]): StageStats {
   return { n: samples.length, meanMs: mean, p95Ms: p95 };
 }
 
-function ema(prev: Corners, next: Corners): Corners {
-  const mix = (a: number, b: number) => EMA_ALPHA * b + (1 - EMA_ALPHA) * a;
-  return next.map((p, i) => ({ x: mix(prev[i].x, p.x), y: mix(prev[i].y, p.y) })) as Corners;
-}
-
-const sameMove = (a: UciMove, b: UciMove) => a.from === b.from && a.to === b.to && (a.promotion ?? '') === (b.promotion ?? '');
-const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+const sameSquares = (a: UciMove, b: UciMove) => a.from === b.from && a.to === b.to;
+/** FEN sin los contadores de jugadas (la confirmación de turno puede usar una jugada nula). */
+const position = (fen: string) => fen.split(' ').slice(0, 4).join(' ');
 
 export async function replayFrames(frames: AsyncIterable<Frame>, pgn: string, opts: ReplayOptions): Promise<ReplayResult> {
   await loadCv();
+  const fps = opts.fps ?? DEFAULT_FPS;
   const parsed = parsePgnMoves(pgn);
   const total = Math.min(parsed.moves.length, opts.maxPlies ?? Infinity);
   const pgnMoves = parsed.moves.slice(0, total);
-  const fens = parsed.fens.slice(0, total + 1);
+  const fens = parsed.fens.slice(0, total + 1).map(position);
 
-  const session = new GameSession(opts.player, new FakeEngine(), 0);
-  const detector = new StabilityDetector();
+  let clock = 0;
+  const now = () => clock;
+  const session = new GameSession(opts.player, new FakeEngine(), 0, now);
+  const stability = new StabilityDetector();
   const events: string[] = [];
   const t = { detect: [] as number[], stability: [] as number[], sample: [] as number[], infer: [] as number[] };
+  const timed = <T>(bucket: number[], fn: () => T): T => {
+    const s = performance.now();
+    try {
+      return fn();
+    } finally {
+      bucket.push(performance.now() - s);
+    }
+  };
 
-  let smoothed: Corners | null = null;
-  let misses = 0;
-  let wasStable = false;
+  // El mismo bucle que la app (src/main.ts), con el reloj de los fotogramas.
+  const forward = forwardGrid(() => session, () => loop);
+  const loop: BoardLoop<Frame> = new BoardLoop<Frame>({
+    detect: (f, prev) => timed(t.detect, () => detectBoard(f, prev)),
+    present: boardPresentAt,
+    trackPin,
+    sample: (f, c) => timed(t.sample, () => sampleSquares(f, c, opts.mode)),
+    stable: (f, c) => timed(t.stability, () => stability.push(f, c)),
+    onStableGrid: async (g) => {
+      const s = performance.now();
+      await forward(g);
+      if (g) t.infer.push(performance.now() - s);
+    },
+    smoother: new CornerSmoother(),
+    resetStable: () => stability.reset(),
+    now,
+  });
+  const drain = () => loop.exclusive(async () => {});
+
   let frameNo = 0;
+  let wasStable = false;
   let stableEvents = 0;
   let gateSkipped = 0;
   let correctionsRequested = 0;
+  let confirmationsRequested = 0;
+  let promotionPrompts = 0;
+  let unresolvedPrompts = 0;
   let acceptedWrong = 0;
   /** Jugadas del PGN seguidas por la sesión (índice en `fens`). */
   let progress = 0;
   const source: Array<'auto' | 'corrected'> = [];
-  let inCorrection = false;
+  let lastPrompt: string | null = null;
 
   /** Compara la posición de la sesión con el PGN y actualiza el progreso. */
   async function evaluate(how: 'auto' | 'corrected'): Promise<void> {
-    let k = fens.indexOf(session.fen);
+    let k = fens.indexOf(position(session.fen));
     if (k < 0) {
       acceptedWrong++;
       events.push(`fotograma ${frameNo}: ACEPTADA ERRÓNEA, la sesión quedó en ${session.fen} (progreso ${progress})`);
@@ -163,9 +194,9 @@ export async function replayFrames(frames: AsyncIterable<Frame>, pgn: string, op
       for (let i = 0; i < 8 && k < 0; i++) {
         const before = session.fen;
         session.undo();
-        await tick();
+        await drain();
         if (session.fen === before) break;
-        k = fens.indexOf(session.fen);
+        k = fens.indexOf(position(session.fen));
       }
       if (k < 0) return;
     }
@@ -174,68 +205,71 @@ export async function replayFrames(frames: AsyncIterable<Frame>, pgn: string, op
     progress = k;
   }
 
-  async function handleStableGrid(frame: Frame, corners: Corners): Promise<void> {
-    let s = performance.now();
-    const grid = sampleSquares(frame, corners, opts.mode);
-    t.sample.push(performance.now() - s);
-    if (grid.filter((c) => c.confidence >= GATE_MIN_CONFIDENCE).length < GATE_MIN_CELLS) {
-      gateSkipped++;
-      events.push(`fotograma ${frameNo}: rejilla descartada por la puerta de confianza`);
-      return;
-    }
-    s = performance.now();
-    await session.onStableGrid(grid);
-    t.infer.push(performance.now() - s);
-    await evaluate('auto');
-
-    // Si la sesión pide corregir, se resuelve con las jugadas verdaderas del PGN.
-    for (let guard = 0; guard < 3; guard++) {
+  /** Responde como lo haría el usuario a lo que pida la sesión, con la verdad del PGN. */
+  async function answerPrompts(): Promise<void> {
+    for (let guard = 0; guard < 4; guard++) {
       const st = session.state;
-      if (st.s !== 'needs-correction') {
-        inCorrection = false;
-        break;
-      }
-      if (!inCorrection) {
-        correctionsRequested++;
-        events.push(`fotograma ${frameNo}: pedida para corregir (progreso ${progress}/${total})`);
-      }
-      inCorrection = true;
-      const seq =
-        st.candidates.find((c) => c.length > 0 && progress + c.length <= total && c.every((m, i) => sameMove(m, pgnMoves[progress + i]))) ??
-        (progress < total ? [pgnMoves[progress]] : []);
-      if (seq.length === 0) break;
+      const key = st.s + JSON.stringify(st);
+      const fresh = key !== lastPrompt;
+      lastPrompt = key;
       const before = session.fen;
-      await session.applyCorrection(seq);
-      if (session.fen === before) break;
-      await evaluate('corrected');
+      if (st.s === 'needs-correction') {
+        if (fresh) {
+          correctionsRequested++;
+          events.push(`fotograma ${frameNo}: pedida para corregir (progreso ${progress}/${total})`);
+        }
+        const seq =
+          st.candidates.find((c) => c.length > 0 && progress + c.length <= total && c.every((m, i) => sameSquares(m, pgnMoves[progress + i])))
+            ?.map((_, i) => pgnMoves[progress + i]) ?? (progress < total ? [pgnMoves[progress]] : []);
+        if (seq.length === 0) return;
+        await loop.exclusive(() => session.applyCorrection(seq));
+        if (session.fen === before) return;
+        await evaluate('corrected');
+      } else if (st.s === 'promotion') {
+        promotionPrompts++;
+        events.push(`fotograma ${frameNo}: pedida la pieza de promoción`);
+        // El usuario elige la pieza real; las casillas son las que vio la cámara.
+        const truth = st.moves.every((m, i) => progress + i < total && sameSquares(m, pgnMoves[progress + i]));
+        const moves = st.moves.map((m, i) => (truth ? pgnMoves[progress + i] : m));
+        await loop.exclusive(() => session.applyCorrection(moves));
+        if (session.fen === before) return;
+        await evaluate('auto');
+      } else if (st.s === 'confirm-position') {
+        confirmationsRequested++;
+        events.push(`fotograma ${frameNo}: pedida confirmar la posición (progreso ${progress}/${total})`);
+        // La verdad: las jugadas del PGN hasta la posición que coincide con la cámara.
+        let ok = false;
+        for (let k = progress; k <= Math.min(total, progress + 8) && !ok; k++) {
+          ok = await session.confirmPosition(pgnMoves.slice(progress, k));
+        }
+        if (!ok) return;
+        await evaluate('corrected');
+      } else {
+        if (st.s === 'unresolved' && st.correctable && fresh) {
+          unresolvedPrompts++;
+          events.push(`fotograma ${frameNo}: tablero sin resolver, se ofrece corregir (progreso ${progress}/${total})`);
+        }
+        return;
+      }
     }
   }
 
   for await (const frame of frames) {
+    clock = (frameNo * 1000) / fps;
     frameNo++;
-    let s = performance.now();
-    let corners = detectBoard(frame, smoothed);
-    if (corners && smoothed) corners = ema(smoothed, corners);
-    if (!corners && smoothed) {
-      misses++;
-      if (misses >= REACQUIRE_AFTER) corners = detectBoard(frame, null); // re-captura
+    const r = loop.step(frame);
+    afterStep(session, r);
+    if (r.event === 'obstructed' && r.stable) {
+      gateSkipped++;
+      events.push(`fotograma ${frameNo}: rejilla descartada por la puerta de confianza`);
     }
-    if (corners) {
-      misses = 0;
-      smoothed = corners;
-    }
-    t.detect.push(performance.now() - s);
-
-    s = performance.now();
-    const stable = detector.push(frame, corners);
-    t.stability.push(performance.now() - s);
-
-    if (stable && !wasStable && corners) {
-      stableEvents++;
-      await handleStableGrid(frame, corners);
-    }
-    wasStable = stable;
+    if (r.stable && !wasStable) stableEvents++;
+    wasStable = r.stable;
+    await drain();
+    await evaluate('auto');
+    await answerPrompts();
   }
+  await drain();
 
   const correct = source.filter((x) => x === 'auto').length;
   const corrected = source.filter((x) => x === 'corrected').length;
@@ -244,12 +278,15 @@ export async function replayFrames(frames: AsyncIterable<Frame>, pgn: string, op
     correct,
     corrected,
     correctionsRequested,
+    confirmationsRequested,
+    promotionPrompts,
+    unresolvedPrompts,
     acceptedWrong,
     neverDetected: total - progress,
     frames: frameNo,
     stableEvents,
     gateSkipped,
-    fps: opts.fps ?? 0,
+    fps,
     timing: { detect: stats(t.detect), stability: stats(t.stability), sample: stats(t.sample), infer: stats(t.infer) },
     events,
   };
@@ -298,12 +335,77 @@ function ffmpegArgs(video: string, fps: number, width: number, extra: string[] =
 /** Mide el tamaño real de salida de ffmpeg con un solo fotograma (comprueba que coincide con ffprobe). */
 function measureOutputSize(ffmpeg: string, video: string, fps: number, width: number): VideoSize {
   const out = spawnSync(ffmpeg, ffmpegArgs(video, fps, width, ['-frames:v', '1']), { maxBuffer: 1 << 28 });
+  if (out.error) throw new Error(`No se pudo ejecutar ffmpeg: ${out.error.message}`);
   if (out.status !== 0 || out.stdout.length === 0) throw new Error(`ffmpeg no pudo leer ${video}: ${out.stderr}`);
   return { width, height: out.stdout.length / (width * 4) };
 }
 
+/** Lo que se usa de un proceso hijo (ffmpeg); en las pruebas, uno falso. */
+export interface FrameProcess {
+  stdout: AsyncIterable<Buffer>;
+  stderr: { on(event: 'data', cb: (d: Buffer | string) => void): unknown };
+  on(event: 'close', cb: (code: number | null, signal: string | null) => void): unknown;
+  on(event: 'error', cb: (err: Error) => void): unknown;
+  kill(): unknown;
+}
+
+/**
+ * Fotogramas RGBA crudos de la salida de un proceso. Falla (en vez de terminar sin más) si el
+ * proceso no arranca, termina con un código distinto de 0 o por una señal, aunque no escriba
+ * nada en stderr, o deja un fotograma incompleto al final: una grabación truncada no debe
+ * parecer jugadas no detectadas.
+ */
+export async function* readRawFrames(child: FrameProcess, width: number, height: number): AsyncGenerator<Frame> {
+  const frameBytes = width * height * 4;
+  let stderr = '';
+  child.stderr.on('data', (d) => (stderr += d));
+  let spawnError: Error | null = null;
+  const exited = new Promise<{ code: number | null; signal: string | null }>((resolveExit) => {
+    child.on('error', (err) => {
+      spawnError = err;
+      resolveExit({ code: null, signal: null });
+    });
+    child.on('close', (code, signal) => resolveExit({ code, signal }));
+  });
+
+  let chunks: Buffer[] = [];
+  let have = 0;
+  let finished = false;
+  let readError: unknown = null;
+  try {
+    try {
+      for await (const chunk of child.stdout) {
+        chunks.push(chunk);
+        have += chunk.length;
+        if (have < frameBytes) continue;
+        let buf = Buffer.concat(chunks, have);
+        let off = 0;
+        while (have - off >= frameBytes) {
+          yield { data: new Uint8ClampedArray(buf.subarray(off, off + frameBytes)), width, height };
+          off += frameBytes;
+        }
+        buf = buf.subarray(off);
+        chunks = buf.length ? [buf] : [];
+        have = buf.length;
+      }
+    } catch (err) {
+      readError = err;
+    }
+    finished = true;
+  } finally {
+    if (!finished) child.kill(); // el consumidor dejó de leer antes del final
+  }
+  const { code, signal } = await exited;
+  if (spawnError) throw new Error(`No se pudo ejecutar ffmpeg: ${(spawnError as Error).message}`);
+  if (signal || code !== 0) {
+    throw new Error(`ffmpeg terminó con ${signal ? `la señal ${signal}` : `el código ${code}`}: ${stderr.trim() || '(sin mensaje)'}`);
+  }
+  if (readError) throw new Error(`Error leyendo la salida de ffmpeg: ${readError instanceof Error ? readError.message : readError}`);
+  if (have > 0) throw new Error(`Fotograma incompleto al final (${have} de ${frameBytes} bytes): la grabación está truncada`);
+}
+
 /** Fotogramas RGBA de un vídeo a `fps` y `width` px de ancho (ffmpeg autogira según los metadatos). */
-export async function* extractFrames(video: string, fps = 10, width = 640): AsyncGenerator<Frame> {
+export async function* extractFrames(video: string, fps = DEFAULT_FPS, width = 640): AsyncGenerator<Frame> {
   if (!existsSync(video)) throw new Error(`No existe el vídeo ${video}`);
   const ffmpeg = findTool('ffmpeg');
   const probed = probeOutputSize(video, width);
@@ -312,36 +414,8 @@ export async function* extractFrames(video: string, fps = 10, width = 640): Asyn
   if (measured.height !== probed.height) {
     console.warn(`Aviso: ffprobe daba ${probed.width}x${probed.height} pero ffmpeg entrega ${measured.width}x${measured.height}; se usa el segundo.`);
   }
-  const { height } = measured;
-  const frameBytes = width * height * 4;
-
   const child = spawn(ffmpeg, ffmpegArgs(video, fps, width), { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  child.stderr.on('data', (d) => (stderr += d));
-  const exited = new Promise<number | null>((r) => child.on('close', r));
-
-  let chunks: Buffer[] = [];
-  let have = 0;
-  try {
-    for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
-      chunks.push(chunk);
-      have += chunk.length;
-      if (have < frameBytes) continue;
-      let buf = Buffer.concat(chunks, have);
-      let off = 0;
-      while (have - off >= frameBytes) {
-        yield { data: new Uint8ClampedArray(buf.subarray(off, off + frameBytes)), width, height };
-        off += frameBytes;
-      }
-      buf = buf.subarray(off);
-      chunks = buf.length ? [buf] : [];
-      have = buf.length;
-    }
-  } finally {
-    child.kill();
-  }
-  const code = await exited;
-  if (code && code !== 0 && stderr.trim()) throw new Error(`ffmpeg terminó con error: ${stderr.trim()}`);
+  yield* readRawFrames(child as unknown as FrameProcess, width, measured.height);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -356,9 +430,9 @@ function parseArgs(argv: string[]) {
   }
   const mode = (flags.mode ?? 'physical') as Mode;
   const player = (flags.player ?? 'w') as Color;
-  const fps = Number(flags.fps ?? 10);
+  const fps = Number(flags.fps ?? DEFAULT_FPS);
   if (pos.length !== 2 || !['physical', 'screen'].includes(mode) || !['w', 'b'].includes(player) || !(fps > 0)) {
-    throw new Error('Uso: npx tsx tools/replay.ts <video> <pgn> [--mode physical|screen] [--player w|b] [--fps 10]');
+    throw new Error('Uso: npx tsx tools/replay.ts <video> <pgn> [--mode physical|screen] [--player w|b] [--fps 30]');
   }
   return { video: pos[0], pgnPath: pos[1], mode, player, fps };
 }
@@ -372,10 +446,13 @@ export function formatReport(r: ReplayResult): string {
   return [
     `Jugadas totales:                 ${r.total}`,
     `Correctas sin intervención:      ${r.correct} (${pct} %)`,
-    `Pedidas para corregir:           ${r.correctionsRequested} (jugadas resueltas así: ${r.corrected})`,
+    `Pedidas para corregir:           ${r.correctionsRequested} (jugadas resueltas con intervención: ${r.corrected})`,
+    `Confirmaciones de posición:      ${r.confirmationsRequested}`,
+    `Elecciones de promoción:         ${r.promotionPrompts}`,
+    `Sin resolver (ofrecido corregir): ${r.unresolvedPrompts}`,
     `ACEPTADAS ERRÓNEAS:              ${r.acceptedWrong}`,
     `Nunca detectadas:                ${r.neverDetected}`,
-    `Fotogramas: ${r.frames}; paradas estables: ${r.stableEvents}; descartadas por la puerta: ${r.gateSkipped}`,
+    `Fotogramas: ${r.frames} a ${r.fps} fps; paradas estables: ${r.stableEvents}; descartadas por la puerta: ${r.gateSkipped}`,
     `Tiempo detect:    ${fmt(r.timing.detect)}`,
     `Tiempo stability: ${fmt(r.timing.stability)}`,
     `Tiempo sample:    ${fmt(r.timing.sample)}`,

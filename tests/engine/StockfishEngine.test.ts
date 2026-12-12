@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest';
 import { StockfishEngine } from '../../src/engine/StockfishEngine';
+import { GuardedEngine } from '../../src/loop';
 
 const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -164,4 +165,103 @@ it('rejects a search on worker error', async () => {
   const result = engine.bestMove(fen, 1500);
   worker.onerror?.({ message: 'worker failed' });
   await expect(result).rejects.toThrow('worker failed');
+});
+
+it('reemplaza un motor silencioso y descarta mensajes antiguos', async () => {
+  vi.useFakeTimers();
+  const {worker,emit,second,engine,init} = setup();
+  emit('uciok'); emit('readyok'); await init;
+  const stale = worker.onmessage!;
+  const failed = expect(engine.bestMove(fen,100)).rejects.toThrow();
+  await vi.advanceTimersByTimeAsync(5200);
+  expect(worker.terminate).toHaveBeenCalledOnce();
+  await failed;
+  const ready = engine.init();
+  second.emit('uciok'); second.emit('readyok'); await ready;
+  const move = engine.bestMove(fen,100);
+  stale({data:'bestmove a2a3'});
+  second.emit('bestmove e2e4');
+  expect(await move).toEqual({from:'e2',to:'e4'});
+});
+
+it('GuardedEngine: un worker mudo se sustituye por uno nuevo; recuperado solo tras su saludo y la siguiente búsqueda funciona', async () => {
+  vi.useFakeTimers();
+  const { worker, emit, second, engine, init, workerFactory } = setup();
+  emit('uciok'); emit('readyok'); await init;
+  const events: string[] = [];
+  const guarded = new GuardedEngine(engine, {
+    onFailure: () => events.push('failure'),
+    onRecovered: () => events.push('recovered'),
+    onDead: () => events.push('dead'),
+  });
+  const stale = worker.onmessage!;
+  const failed = expect(guarded.bestMove(fen, 100)).rejects.toThrow();
+  await vi.advanceTimersByTimeAsync(5100); // el worker nunca contesta: ni bestmove ni nada
+  await failed;
+  expect(worker.terminate).toHaveBeenCalledOnce();
+  expect(workerFactory).toHaveBeenCalledTimes(2);
+  expect(engine.ready).toBe(false);
+  expect(events).toEqual(['failure']); // aún sin saludo del nuevo worker
+  stale({ data: 'readyok' });
+  stale({ data: 'bestmove a2a3' });
+  await Promise.resolve();
+  expect(events).toEqual(['failure']);
+  second.emit('uciok');
+  second.emit('readyok');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(events).toEqual(['failure', 'recovered']);
+  const move = guarded.bestMove(fen, 100);
+  expect(second.commands.slice(-2)).toEqual(['position fen ' + fen, 'go movetime 100']);
+  stale({ data: 'bestmove h2h3' });
+  second.emit('bestmove d2d4');
+  await expect(move).resolves.toEqual({ from: 'd2', to: 'd4' });
+});
+
+it('GuardedEngine: un stop sin bestmove de vaciado no deja la siguiente búsqueda colgada', async () => {
+  vi.useFakeTimers();
+  const { emit, second, engine, init, worker } = setup();
+  emit('uciok'); emit('readyok'); await init;
+  const events: string[] = [];
+  const guarded = new GuardedEngine(engine, { onRecovered: () => events.push('recovered'), onDead: () => events.push('dead') });
+  const first = expect(guarded.bestMove(fen, 100)).rejects.toThrow();
+  guarded.stop();
+  await first;
+  const next = expect(guarded.bestMove(fen, 100)).rejects.toThrow();
+  await vi.advanceTimersByTimeAsync(5100); // el bestmove del stop nunca llega
+  await next;
+  expect(worker.terminate).toHaveBeenCalledOnce();
+  second.emit('uciok'); second.emit('readyok');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(events).toEqual(['recovered']);
+});
+
+it('GuardedEngine: durante la descarga una búsqueda espera sin plazo y luego se hace', async () => {
+  vi.useFakeTimers();
+  const { emit, commands, engine } = setup();
+  const guarded = new GuardedEngine(engine, { onRecovered: vi.fn(), onDead: vi.fn() });
+  const move = guarded.bestMove(fen, 100);
+  await vi.advanceTimersByTimeAsync(120_000); // descarga lenta del build de un hilo
+  expect(commands).toEqual(['uci']);
+  emit('uciok'); emit('readyok');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(commands.slice(-2)).toEqual(['position fen ' + fen, 'go movetime 100']);
+  emit('bestmove e2e4');
+  await expect(move).resolves.toEqual({ from: 'e2', to: 'e4' });
+});
+
+it('informa del progreso de descarga del build de un hilo', async () => {
+  const progress: number[] = [];
+  vi.stubGlobal('crossOriginIsolated', false);
+  const { worker } = fakeWorker();
+  const posted: unknown[] = [];
+  worker.postMessage = (m: unknown) => { posted.push(m); };
+  const engine = new StockfishEngine({ workerFactory: () => worker as unknown as Worker, onProgress: (f) => progress.push(f) });
+  void engine.init().catch(() => {});
+  const port = (posted[0] as { progressPort: MessagePort }).progressPort;
+  expect(posted[1]).toBe('uci');
+  port.postMessage({ percent: 0.5 });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(progress).toEqual([0, 0.5]);
+  port.close();
+  engine.invalidate();
 });

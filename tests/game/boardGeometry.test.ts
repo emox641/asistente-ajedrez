@@ -76,3 +76,29 @@ describe('detectStartOrientation', () => {
     expect(detectStartOrientation(g)).toBeNull();
   });
 });
+
+describe('detectStartOrientation: votos fiables (I9)', () => {
+  /** Baja la confianza de las primeras `n` casillas de las filas vacías (no votan color). */
+  function withUnreliable(g: GridObservation, n: number): GridObservation {
+    const out = g.map((c) => ({ ...c }));
+    for (let k = 0; k < n; k++) out[16 + k].confidence = 0.1;
+    return out;
+  }
+  it('60 casillas seguras bastan; 59 no', () => {
+    expect(detectStartOrientation(withUnreliable(startGrid(), 4))).toBe('white-bottom');
+    expect(detectStartOrientation(withUnreliable(startGrid(), 5))).toBeNull();
+  });
+
+  it('un empate de votos seguros en cada lado no decide aunque haya 60 seguras', () => {
+    const g = startGrid();
+    // Cada lado: 7 claras y 7 oscuras seguras + 2 votos casi nulos que darían la mayoría.
+    for (const [rows, majority] of [[[0, 1], 'dark'], [[6, 7], 'light']] as const) {
+      const cells = rows.flatMap((r) => [...Array(8).keys()].map((c) => r * 8 + c));
+      cells.forEach((i, k) => {
+        g[i] = k < 2 ? obs(majority, 0.05) : obs(k % 2 ? 'light' : 'dark');
+      });
+    }
+    expect(g.filter((c) => c.confidence >= 0.6)).toHaveLength(60);
+    expect(detectStartOrientation(g)).toBeNull();
+  });
+});

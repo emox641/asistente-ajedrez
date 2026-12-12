@@ -1,6 +1,6 @@
 import type { Cell, Corners, GridObservation, Mode, ObservedCell } from '../types';
 import type { Frame } from './frame';
-import { getCv, matFromFrame } from './cv';
+import { MatScope, getCv, matFromFrame } from './cv';
 import { homographyFromCorners } from './homography';
 
 /** Lado de cada casilla en la imagen rectificada (tablero de 256×256). */
@@ -107,15 +107,16 @@ export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetr
     h[6] * k, h[7] * k, (h[6] + h[7]) * 0.5 * k + h[8],
   ];
 
-  const rgba = matFromFrame(cv, frame);
-  const gray = new cv.Mat();
-  const rect = new cv.Mat();
-  const blurred = new cv.Mat();
-  const edges = new cv.Mat();
-  const m = cv.matFromArray(3, 3, cv.CV_64F, inv);
   let grayData: Uint8Array;
   let edgeData: Uint8Array;
+  const scope = new MatScope();
   try {
+    const rgba = matFromFrame(cv, frame, scope);
+    const gray = scope.add(new cv.Mat());
+    const rect = scope.add(new cv.Mat());
+    const blurred = scope.add(new cv.Mat());
+    const edges = scope.add(new cv.Mat());
+    const m = scope.add(cv.matFromArray(3, 3, cv.CV_64F, inv));
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     cv.warpPerspective(gray, rect, m, new cv.Size(N, N), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE);
     const ksize = mode === 'screen' ? 5 : 3;
@@ -124,7 +125,7 @@ export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetr
     grayData = new Uint8Array(rect.data);
     edgeData = new Uint8Array(edges.data);
   } finally {
-    for (const mat of [rgba, gray, rect, blurred, edges, m]) mat.delete();
+    scope.release();
   }
 
   const out: SquareMetrics[] = [];

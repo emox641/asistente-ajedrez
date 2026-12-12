@@ -8,7 +8,7 @@
  */
 import type { Cell, Corners, Point } from '../../src/types';
 import type { Frame } from '../../src/vision/frame';
-import { getCv } from '../../src/vision/cv';
+import { MatScope, getCv } from '../../src/vision/cv';
 import { homographyFromCorners, project } from '../../src/vision/homography';
 
 export type Rgb = [number, number, number];
@@ -112,13 +112,16 @@ function polyFromPoints(cv: any, pts: Point[]): any {
 }
 
 function fillPolygon(cv: any, img: any, pts: Point[], fill: Rgb, outline: Rgb | null): void {
-  const m = polyFromPoints(cv, pts);
-  const vec = new cv.MatVector();
-  vec.push_back(m);
-  cv.fillPoly(img, vec, rgba(fill), cv.LINE_AA);
-  if (outline) cv.polylines(img, vec, true, rgba(outline), 1, cv.LINE_AA);
-  vec.delete();
-  m.delete();
+  const scope = new MatScope();
+  try {
+    const m = scope.add(polyFromPoints(cv, pts));
+    const vec = scope.add(new cv.MatVector());
+    vec.push_back(m);
+    cv.fillPoly(img, vec, rgba(fill), cv.LINE_AA);
+    if (outline) cv.polylines(img, vec, true, rgba(outline), 1, cv.LINE_AA);
+  } finally {
+    scope.release();
+  }
 }
 
 function circlePoints(cx: number, cy: number, rx: number, ry: number, n = 48): Point[] {
@@ -191,62 +194,66 @@ export function renderBoard(spec: BoardSpec): Scene {
   const f = Math.round(frameSq * SQ);
   const size = 8 * SQ + 2 * f;
 
-  const board = new cv.Mat(size, size, cv.CV_8UC4, rgba(p.frame ?? p.light));
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      const idx = row * 8 + col;
-      const isLight = (row + col) % 2 === 0;
-      const hl = spec.highlights?.find((x) => x.idx === idx);
-      const color = hl ? hl.color : isLight ? p.light : p.dark;
-      const x0 = f + col * SQ;
-      const y0 = f + row * SQ;
-      cv.rectangle(board, new cv.Point(x0, y0), new cv.Point(x0 + SQ - 1, y0 + SQ - 1), rgba(color), -1);
-      if (spec.coordinates) {
-        // Glifo en el color de la otra casilla, como chess.com.
-        const glyph = rgba(isLight ? p.dark : p.light);
-        const font = cv.FONT_HERSHEY_SIMPLEX;
-        if (row === 7) {
-          const letter = 'abcdefgh'[col];
-          cv.putText(board, letter, new cv.Point(x0 + Math.round(0.72 * SQ), y0 + Math.round(0.9 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
-        }
-        if (col === 0) {
-          cv.putText(board, String(8 - row), new cv.Point(x0 + Math.round(0.05 * SQ), y0 + Math.round(0.27 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
-        }
-      }
-      if (spec.style === 'flat' && spec.cells[idx] !== 'empty') {
-        drawFlatPiece(cv, board, x0, y0, SQ, p, spec.cells[idx]);
-      }
-    }
-  }
-  for (const fp of spec.floating ?? []) {
-    drawFlatPiece(cv, board, f + fp.col * SQ, f + fp.row * SQ, SQ, p, fp.cell);
-  }
-
-  // Esquinas de la zona de juego en la imagen cenital (bordes de píxel: -0.5).
-  const e0 = f - 0.5;
-  const e1 = f + 8 * SQ - 0.5;
-  const src = cv.matFromArray(4, 1, cv.CV_32FC2, [e0, e0, e1, e0, e1, e1, e0, e1]);
-  const c = spec.corners;
-  const dst = cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]);
-  const m = cv.getPerspectiveTransform(src, dst);
-  const out = new cv.Mat(H, W, cv.CV_8UC4, rgba(p.bg));
-  cv.warpPerspective(board, out, m, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_TRANSPARENT, new cv.Scalar());
-
-  if (spec.style === 'standing') {
-    const hm = homographyFromCorners(spec.corners);
+  const scope = new MatScope();
+  try {
+    const board = scope.add(new cv.Mat(size, size, cv.CV_8UC4, rgba(p.frame ?? p.light)));
     for (let row = 0; row < 8; row++) {
       for (let col = 0; col < 8; col++) {
         const idx = row * 8 + col;
-        const cell = spec.cells[idx];
-        if (cell === 'empty') continue;
-        drawStandingPiece(cv, out, hm, row, col, spec.heights?.[idx] ?? defaultHeight(row), p, cell);
+        const isLight = (row + col) % 2 === 0;
+        const hl = spec.highlights?.find((x) => x.idx === idx);
+        const color = hl ? hl.color : isLight ? p.light : p.dark;
+        const x0 = f + col * SQ;
+        const y0 = f + row * SQ;
+        cv.rectangle(board, new cv.Point(x0, y0), new cv.Point(x0 + SQ - 1, y0 + SQ - 1), rgba(color), -1);
+        if (spec.coordinates) {
+          // Glifo en el color de la otra casilla, como chess.com.
+          const glyph = rgba(isLight ? p.dark : p.light);
+          const font = cv.FONT_HERSHEY_SIMPLEX;
+          if (row === 7) {
+            const letter = 'abcdefgh'[col];
+            cv.putText(board, letter, new cv.Point(x0 + Math.round(0.72 * SQ), y0 + Math.round(0.9 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
+          }
+          if (col === 0) {
+            cv.putText(board, String(8 - row), new cv.Point(x0 + Math.round(0.05 * SQ), y0 + Math.round(0.27 * SQ)), font, 0.65, glyph, 2, cv.LINE_AA);
+          }
+        }
+        if (spec.style === 'flat' && spec.cells[idx] !== 'empty') {
+          drawFlatPiece(cv, board, x0, y0, SQ, p, spec.cells[idx]);
+        }
       }
     }
-  }
+    for (const fp of spec.floating ?? []) {
+      drawFlatPiece(cv, board, f + fp.col * SQ, f + fp.row * SQ, SQ, p, fp.cell);
+    }
 
-  const frame: Frame = { data: new Uint8ClampedArray(out.data), width: W, height: H };
-  for (const mat of [board, src, dst, m, out]) mat.delete();
-  return { frame, corners: spec.corners };
+    // Esquinas de la zona de juego en la imagen cenital (bordes de píxel: -0.5).
+    const e0 = f - 0.5;
+    const e1 = f + 8 * SQ - 0.5;
+    const src = scope.add(cv.matFromArray(4, 1, cv.CV_32FC2, [e0, e0, e1, e0, e1, e1, e0, e1]));
+    const c = spec.corners;
+    const dst = scope.add(cv.matFromArray(4, 1, cv.CV_32FC2, [c[0].x, c[0].y, c[1].x, c[1].y, c[2].x, c[2].y, c[3].x, c[3].y]));
+    const m = scope.add(cv.getPerspectiveTransform(src, dst));
+    const out = scope.add(new cv.Mat(H, W, cv.CV_8UC4, rgba(p.bg)));
+    cv.warpPerspective(board, out, m, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_TRANSPARENT, new cv.Scalar());
+
+    if (spec.style === 'standing') {
+      const hm = homographyFromCorners(spec.corners);
+      for (let row = 0; row < 8; row++) {
+        for (let col = 0; col < 8; col++) {
+          const idx = row * 8 + col;
+          const cell = spec.cells[idx];
+          if (cell === 'empty') continue;
+          drawStandingPiece(cv, out, hm, row, col, spec.heights?.[idx] ?? defaultHeight(row), p, cell);
+        }
+      }
+    }
+
+    const frame: Frame = { data: new Uint8ClampedArray(out.data), width: W, height: H };
+    return { frame, corners: spec.corners };
+  } finally {
+    scope.release();
+  }
 }
 
 /** Tablero estilo chess.com casi cenital (girado 2°), posición inicial. */
@@ -294,30 +301,34 @@ export function boardPerspective(
 /** Desenfoque gaussiano fuerte de todo el fotograma (cámara desenfocada). */
 export function defocus(frame: Frame, ksize = 15): Frame {
   const cv = getCv();
-  const src = new cv.Mat(frame.height, frame.width, cv.CV_8UC4);
-  const dst = new cv.Mat();
+  const scope = new MatScope();
   try {
+    const src = scope.add(new cv.Mat(frame.height, frame.width, cv.CV_8UC4));
+    const dst = scope.add(new cv.Mat());
     src.data.set(frame.data);
     cv.GaussianBlur(src, dst, new cv.Size(ksize, ksize), 0);
     return { data: new Uint8ClampedArray(dst.data), width: frame.width, height: frame.height };
   } finally {
-    src.delete();
-    dst.delete();
+    scope.release();
   }
 }
 
 /** Escena sin tablero: mesa con objetos, incluido un rectángulo grande liso (> 15 % del área). */
 export function noBoard(): Scene {
   const cv = getCv();
-  const out = new cv.Mat(H, W, cv.CV_8UC4, rgba([92, 96, 104]));
-  cv.rectangle(out, new cv.Point(140, 90), new cv.Point(480, 380), rgba([210, 205, 190]), -1);
-  cv.rectangle(out, new cv.Point(180, 130), new cv.Point(300, 200), rgba([60, 80, 140]), -1);
-  cv.circle(out, new cv.Point(560, 80), 40, rgba([200, 60, 50]), -1);
-  cv.circle(out, new cv.Point(80, 400), 50, rgba([40, 40, 40]), -1);
-  cv.line(out, new cv.Point(20, 20), new cv.Point(620, 460), rgba([250, 250, 250]), 3);
-  const frame: Frame = { data: new Uint8ClampedArray(out.data), width: W, height: H };
-  out.delete();
-  return { frame, corners: TOPDOWN_CORNERS };
+  const scope = new MatScope();
+  try {
+    const out = scope.add(new cv.Mat(H, W, cv.CV_8UC4, rgba([92, 96, 104])));
+    cv.rectangle(out, new cv.Point(140, 90), new cv.Point(480, 380), rgba([210, 205, 190]), -1);
+    cv.rectangle(out, new cv.Point(180, 130), new cv.Point(300, 200), rgba([60, 80, 140]), -1);
+    cv.circle(out, new cv.Point(560, 80), 40, rgba([200, 60, 50]), -1);
+    cv.circle(out, new cv.Point(80, 400), 50, rgba([40, 40, 40]), -1);
+    cv.line(out, new cv.Point(20, 20), new cv.Point(620, 460), rgba([250, 250, 250]), 3);
+    const frame: Frame = { data: new Uint8ClampedArray(out.data), width: W, height: H };
+    return { frame, corners: TOPDOWN_CORNERS };
+  } finally {
+    scope.release();
+  }
 }
 
 /** Fotograma gris uniforme (RGBA) — para el detector de estabilidad, sin OpenCV. */

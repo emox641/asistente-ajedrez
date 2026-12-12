@@ -62,6 +62,12 @@ describe('angleOk', () => {
   it('lado lejano al 80 % → bien', () => {
     expect(angleOk(trapezoid(0.8))).toBe(true);
   });
+  it('rechaza un rectángulo de 320×80 (filas aplastadas) en ambos sentidos', () => {
+    const flat: Corners = [{ x: 0, y: 0 }, { x: 320, y: 0 }, { x: 320, y: 80 }, { x: 0, y: 80 }];
+    expect(angleOk(flat)).toBe(false);
+    expect(angleOk(flat.map((p) => ({ x: p.y, y: p.x })) as Corners)).toBe(false);
+    expect(angleOk([{ x: 0, y: 0 }, { x: 320, y: 0 }, { x: 320, y: 220 }, { x: 0, y: 220 }])).toBe(true);
+  });
   it('también vale si el lado lejano es el izquierdo/derecho (celular girado)', () => {
     const t = trapezoid(0.5).map((p) => ({ x: p.y, y: p.x })) as Corners;
     expect(angleOk(t)).toBe(false);

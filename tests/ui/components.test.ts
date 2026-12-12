@@ -4,6 +4,7 @@ import { DEFAULT_POSITION } from 'chess.js';
 import { showSetup } from '../../src/ui/setupScreen';
 import { MiniBoard } from '../../src/ui/miniBoard';
 import { StatusBar } from '../../src/ui/statusBar';
+import { choosePromotion } from '../../src/ui/promotionPicker';
 import type { SessionState } from '../../src/game/GameSession';
 
 let root: HTMLElement;
@@ -21,7 +22,7 @@ it('resolves setup after choosing a color and a board', async () => {
   const setup = showSetup(root);
   button('Negras').click();
   button('Pantalla').click();
-  expect(await setup).toEqual({ player: 'b', mode: 'screen' });
+  expect(await setup).toEqual({ player: 'b', mode: 'screen', movetimeMs: 1500 });
 });
 
 it('renders pieces, both move highlights and both orientations', () => {
@@ -78,6 +79,11 @@ it('shows each state, game result, angle hint and action', () => {
     [{ s: 'thinking' }, 'Pensando…'],
     [{ s: 'your-turn', best: e4 }, 'Tu turno'],
     [{ s: 'needs-correction', candidates: [] }, 'No estoy seguro: toca la jugada que se hizo'],
+    [{ s: 'confirm-position', turn: 'w', moves: [] }, '¿Sigue la misma posición? Juegan blancas'],
+    [{ s: 'confirm-position', turn: 'b', moves: [e4] }, '¿Sigue la misma posición? Juegan negras'],
+    [{ s: 'unresolved', correctable: false }, 'No entiendo el tablero — revisa las piezas'],
+    [{ s: 'promotion', moves: [] }, 'Elige la pieza de promoción'],
+    [{ s: 'your-turn', best: { from: 'a7', to: 'a8', promotion: 'r' } }, 'Tu turno · a7 → a8, promoción a Torre'],
     [{ s: 'game-over', result: 'checkmate' }, 'Partida terminada'],
   ];
   for (const [state, label] of states) {
@@ -100,4 +106,29 @@ it('shows each state, game result, angle hint and action', () => {
   button('Reiniciar').click();
   button('Cambiar color').click();
   for (const callback of Object.values(handlers)) expect(callback).toHaveBeenCalledTimes(1);
+});
+
+it('asks for the promotion piece with Dama preselected and returns the chosen line', async () => {
+  const line = [{ from: 'a7', to: 'a8', promotion: 'q' as const }, { from: 'h7', to: 'g6' }];
+  const picked = choosePromotion(root, line);
+  expect(root.textContent).toContain('Promoción en a8');
+  const pressed = () => [...root.querySelectorAll('button[aria-pressed="true"]')].map(b => b.textContent);
+  expect(pressed()).toEqual(['Dama']);
+  for (const name of ['Dama', 'Torre', 'Alfil', 'Caballo']) expect(button(name)).toBeDefined();
+  button('Caballo').click();
+  expect(pressed()).toEqual(['Caballo']);
+  button('Confirmar').click();
+  expect(await picked).toEqual([{ from: 'a7', to: 'a8', promotion: 'n' }, { from: 'h7', to: 'g6' }]);
+  expect(line[0].promotion).toBe('q');
+});
+
+it('offers the search time with a Spanish label and the 1.5 s default', async () => {
+  const setup = showSetup(root);
+  expect(root.textContent).toContain('Tiempo de búsqueda del motor');
+  const select = root.querySelector('select')!;
+  expect(select.value).toBe('1500');
+  select.value = '2000';
+  button('Blancas').click();
+  button('Físico').click();
+  expect(await setup).toEqual({ player: 'w', mode: 'physical', movetimeMs: 2000 });
 });

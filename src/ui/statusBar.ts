@@ -1,9 +1,13 @@
 import type { SessionState } from '../game/GameSession';
+import { promotionNames } from '../types';
 import './styles.css';
 
 const messages: Record<SessionState['s'], string> = {
   'waiting-start': 'Apunta al tablero en la posición inicial',
   'board-lost': 'No veo el tablero',
+  'confirm-position': '¿Sigue la misma posición?',
+  promotion: 'Elige la pieza de promoción',
+  unresolved: 'No entiendo el tablero — revisa las piezas',
   'opponent-turn': 'Esperando la jugada del bot',
   thinking: 'Pensando…',
   'your-turn': 'Tu turno',
@@ -41,7 +45,13 @@ export class StatusBar {
   }
 
   show(state: SessionState): void {
-    this.message.textContent = messages[state.s];
+    let text = messages[state.s];
+    if (state.s === 'confirm-position') text += ' Juegan ' + (state.turn === 'w' ? 'blancas' : 'negras');
+    if (state.s === 'your-turn' && state.best.promotion) {
+      // Origen y destino no bastan para una promoción menor: se nombra la pieza.
+      text += ` · ${state.best.from} → ${state.best.to}, promoción a ${promotionNames[state.best.promotion]}`;
+    }
+    this.message.textContent = text;
     this.result.hidden = state.s !== 'game-over';
     this.result.textContent = state.s === 'game-over' ? results[state.result] : '';
   }

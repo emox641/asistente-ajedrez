@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BoardLoop, boardPresentAt, trackPin, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { BoardLoop, afterStep, forwardGrid, boardPresentAt, trackPin, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
 import { CornerSmoother } from '../src/overlay/CornerSmoother';
 import { loadCv } from '../src/vision/cv';
 import { sampleSquares } from '../src/vision/sampleSquares';
@@ -672,6 +672,124 @@ describe('GuardedEngine', () => {
       expect(events[0]).toBe('failure');
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+it('un tablero de 320 por 80 nunca llega a inferencia', () => {
+  const t = setup({ detect: () => [{x:0,y:0},{x:320,y:0},{x:320,y:80},{x:0,y:80}] });
+  t.setStable(true);
+  for (let i=0; i<20; i++) t.loop.step(i);
+  expect(t.calls).toHaveLength(0);
+});
+it.each([true,false])('al saltar con o sin hueco usa una única geometría verificada (%s)', gap => {
+  const t = setup();
+  const loop = new BoardLoop({...t.deps, smoother: new CornerSmoother()});
+  loop.step(0);
+  if (gap) {
+    t.deps.detect.mockReturnValue(null);
+    t.deps.trackPin.mockReturnValue(null);
+    loop.step(1);
+  }
+  const moved = shift(C,18);
+  t.deps.detect.mockReturnValue(moved);
+  t.setStable(true);
+  expect(loop.step(2).corners).toEqual(moved);
+  expect(t.deps.present).toHaveBeenLastCalledWith(2,moved);
+  expect(t.deps.sample).toHaveBeenLastCalledWith(2,moved);
+});
+
+describe('seguimiento manual con giro de muñeca (I2)', () => {
+  const SIZE = 240;
+  const CELL = 15;
+  const CENTER = 120;
+  /** Tablero sin borde de 8×8 casillas girado `deg` grados sobre su centro, con piezas y un marco de madera alrededor (distractor). */
+  function rotated(deg: number, dx = 0) {
+    const a = (deg * Math.PI) / 180;
+    const cos = Math.cos(a), sin = Math.sin(a);
+    const data = new Uint8ClampedArray(SIZE * SIZE * 4);
+    for (let y = 0; y < SIZE; y++) {
+      for (let x = 0; x < SIZE; x++) {
+        // Coordenadas del tablero (en casillas, 0..8) del píxel: giro inverso.
+        const rx = x + 0.5 - CENTER - dx, ry = y + 0.5 - CENTER;
+        const u = (cos * rx + sin * ry) / CELL + 4;
+        const v = (-sin * rx + cos * ry) / CELL + 4;
+        let value = 128;
+        if (u >= 0 && u < 8 && v >= 0 && v < 8) {
+          const col = Math.floor(u), row = Math.floor(v);
+          const piece = (row < 2 || row > 5) && Math.hypot((u % 1) - 0.5, (v % 1) - 0.5) < 0.3;
+          value = piece ? (row < 2 ? 8 : 248) : (row + col) % 2 ? 40 : 200;
+        } else if (u >= -1.2 && u < 9.2 && v >= -1.2 && v < 9.2) {
+          value = 90 + 10 * Math.sin(u * 3); // marco con veta
+        }
+        const i = (y * SIZE + x) * 4;
+        data.fill(value, i, i + 3);
+        data[i + 3] = 255;
+      }
+    }
+    return { width: SIZE, height: SIZE, data };
+  }
+  function truth(deg: number, dx = 0): Corners {
+    const a = (deg * Math.PI) / 180;
+    const half = 4 * CELL;
+    return ([[-half, -half], [half, -half], [half, half], [-half, half]] as const).map(([px, py]) => ({
+      x: CENTER + dx + Math.cos(a) * px - Math.sin(a) * py,
+      y: CENTER + Math.sin(a) * px + Math.cos(a) * py,
+    })) as Corners;
+  }
+  const error = (a: Corners, b: Corners) => Math.max(...a.map((p, i) => Math.hypot(p.x - b[i].x, p.y - b[i].y)));
+
+  it.each([0, 2, 3, 5, 8, 10])('un giro directo de %i° mantiene las casillas alineadas', (deg) => {
+    const t = setup({ detect: () => null });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(truth(0), rotated(0));
+    t.setStable(true);
+    const frame = rotated(deg, 3);
+    const r = loop.step(frame);
+    expect(r.corners).not.toBeNull();
+    expect(error(r.corners!, truth(deg, 3))).toBeLessThan(0.2 * CELL);
+    expect(r.event).toBe('grid');
+    expect(t.deps.sample).toHaveBeenCalledWith(frame, r.corners);
+  });
+
+  it('un barrido gradual de 0 a 10° no pierde el tablero ni se desalinea', () => {
+    const t = setup({ detect: () => null });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(truth(0), rotated(0));
+    for (let deg = 0; deg <= 10; deg += 0.5) {
+      const r = loop.step(rotated(deg));
+      expect(r.event, `${deg}°`).not.toBe('lost');
+      expect(error(r.corners!, truth(deg)), `${deg}°`).toBeLessThan(0.2 * CELL);
+    }
+    expect(loop.isPinned).toBe(true);
+  });
+});
+
+describe('enlace bucle ↔ sesión compartido por la app y la reproducción', () => {
+  const consumer = (s: string) => ({
+    state: { s },
+    onStableGrid: vi.fn(async () => {}),
+    invalidateVision: vi.fn(),
+  });
+
+  it('una lectura descartada en un periodo estable quita el consejo; un tapado en movimiento no', () => {
+    const c = consumer('your-turn');
+    afterStep(c, { event: 'obstructed', stable: false } as any);
+    expect(c.invalidateVision).not.toHaveBeenCalled();
+    afterStep(c, { event: 'obstructed', stable: true } as any);
+    afterStep(c, { event: 'grid', stable: true } as any);
+    expect(c.invalidateVision).toHaveBeenCalledTimes(1);
+  });
+
+  it('reintenta el periodo estable tras una rejilla no entendida o que aún no es la inicial', async () => {
+    for (const [s, retries] of [['unresolved', 1], ['waiting-start', 1], ['your-turn', 0]] as const) {
+      const c = consumer(s);
+      const loop = { retryStable: vi.fn() };
+      const forward = forwardGrid(() => c, () => loop);
+      await forward({} as any);
+      await forward(null);
+      expect(c.onStableGrid).toHaveBeenCalledTimes(2);
+      expect(loop.retryStable).toHaveBeenCalledTimes(retries);
     }
   });
 });

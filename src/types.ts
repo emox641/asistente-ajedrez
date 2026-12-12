@@ -13,7 +13,13 @@ export interface UciMove { from: string; to: string; promotion?: 'q' | 'r' | 'b'
 export interface Point { x: number; y: number }
 export type Corners = [Point, Point, Point, Point]; // TL, TR, BR, BL en la imagen
 export interface Engine {
+  /** false mientras el motor se descarga o reinicia (opcional: sin él se da por listo). */
+  readonly ready?: boolean;
+  /** Descarta el worker actual (colgado o roto); el siguiente `init()` arranca uno nuevo. */
+  invalidate?(): void;
   init(): Promise<void>;
   bestMove(fen: string, movetimeMs: number): Promise<UciMove>;
   stop(): void;
 }
+
+export const promotionNames = { q: 'Dama', r: 'Torre', b: 'Alfil', n: 'Caballo' } as const;

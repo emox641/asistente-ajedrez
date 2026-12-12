@@ -40,9 +40,52 @@ export function getCv(): CV {
   return instance;
 }
 
-/** Mat RGBA (CV_8UC4) con los píxeles del fotograma. Quien la recibe debe llamar a `.delete()`. */
-export function matFromFrame(cv: CV, frame: Frame): CvNamespace.Mat {
-  const mat = new cv.Mat(frame.height, frame.width, cv.CV_8UC4);
-  mat.data.set(frame.data);
+/** Algo que se libera con `.delete()` (Mat, MatVector…). */
+export interface Deletable {
+  delete(): void;
+}
+
+/**
+ * Ámbito de propiedad de objetos de OpenCV: cada objeto se registra justo al crearlo
+ * (`scope.add(new cv.Mat())`) y `release()` (en un `finally`) los borra todos una sola vez,
+ * aunque una operación o una reserva posterior lance a medio camino.
+ */
+export class MatScope {
+  private owned: Deletable[] = [];
+
+  add<T extends Deletable>(obj: T): T {
+    this.owned.push(obj);
+    return obj;
+  }
+
+  release(): void {
+    const owned = this.owned;
+    this.owned = [];
+    let first: unknown = null;
+    for (let i = owned.length - 1; i >= 0; i--) {
+      try {
+        owned[i].delete();
+      } catch (err) {
+        first ??= err;
+      }
+    }
+    if (first) throw first;
+  }
+}
+
+/**
+ * Mat RGBA (CV_8UC4) con los píxeles del fotograma, registrada en `scope` (que la borrará).
+ * Comprueba antes de reservar que el búfer tiene exactamente ancho·alto·4 bytes.
+ */
+export function matFromFrame(cv: CV, frame: Frame, scope: MatScope): CvNamespace.Mat {
+  const { width, height, data } = frame;
+  if (!(Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0)) {
+    throw new Error(`Fotograma con tamaño inválido: ${width}x${height}`);
+  }
+  if (data.length !== width * height * 4) {
+    throw new Error(`Fotograma de ${width}x${height} con ${data.length} bytes (se esperaban ${width * height * 4})`);
+  }
+  const mat = scope.add(new cv.Mat(height, width, cv.CV_8UC4));
+  mat.data.set(data);
   return mat;
 }

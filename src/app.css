@@ -80,6 +80,36 @@ body {
 }
 
 .app-setup[hidden],
+.app-engine,
+.app-decision,
+.app-about {
+  margin: 0;
+  padding: 6px max(10px, env(safe-area-inset-left));
+  background: #fcfaf5;
+  color: #182e27;
+  font: 1rem/1.35 system-ui, sans-serif;
+}
+
+.app-decision:empty {
+  display: none;
+}
+
+.app-decision button,
+.app-engine-retry,
+.chess-promotion button {
+  min-width: 44px;
+  min-height: 44px;
+  margin: 4px 6px 4px 0;
+  font: inherit;
+}
+
+.chess-promotion button[aria-pressed='true'] {
+  background: #182e27;
+  color: #fcfaf5;
+}
+
+.app-engine[hidden],
+.app-engine-retry[hidden],
 .app-error[hidden],
 .app-hint[hidden],
 .app-board[hidden],

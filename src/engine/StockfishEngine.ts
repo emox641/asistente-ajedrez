@@ -20,7 +20,16 @@ export class StockfishEngine implements Engine {
   // UCI has no request IDs. A stopped go still owns the next bestmove.
   private draining = false;
 
-  constructor({ workerFactory = url => new Worker(url) }: { workerFactory?: WorkerFactory } = {}) {
+  private abortWorker?: (reason: Error) => void;
+  private searchTimer?: ReturnType<typeof setTimeout>;
+  private generation = 0;
+  private progress?: (fraction: number) => void;
+
+  /**
+   * @param onProgress fracción descargada (0..1) del build de un hilo mientras se carga.
+   */
+  constructor({ onProgress, workerFactory = url => new Worker(url) }: { workerFactory?: WorkerFactory; onProgress?: (fraction: number) => void } = {}) {
+    this.progress = onProgress;
     this.workerFactory = workerFactory;
   }
 
@@ -28,14 +37,38 @@ export class StockfishEngine implements Engine {
     return this.activeBuild;
   }
 
+  /** Hay un worker que completó el saludo UCI. */
+  get ready(): boolean {
+    return this.activeBuild !== undefined;
+  }
+
+  /**
+   * Descarta el worker actual (colgado, roto o con una carga atascada): se termina, sus
+   * búsquedas pendientes se rechazan y sus mensajes tardíos se ignoran. El siguiente `init()`
+   * arranca y saluda a un worker nuevo.
+   */
+  invalidate(): void {
+    this.generation++;
+    const reason = new Error('Motor reiniciado');
+    this.abortWorker?.(reason);
+    clearTimeout(this.searchTimer);
+    this.active?.reject(reason);
+    this.queued?.reject(reason);
+    this.active = this.queued = this.activeBuild = undefined;
+    this.draining = false;
+    this.initialization = undefined;
+  }
+
   init(): Promise<void> {
+    const generation = this.generation;
     return this.initialization ??= this.initialize().catch(error => {
-      this.initialization = undefined;
+      if (generation === this.generation) this.initialization = undefined;
       throw error;
     });
   }
 
   private async initialize(): Promise<void> {
+    const generation = this.generation;
     if (globalThis.crossOriginIsolated === true) {
       try {
         await this.startWorker('threaded');
@@ -44,6 +77,7 @@ export class StockfishEngine implements Engine {
         // Isolation allows shared memory, but pthread startup can still fail.
       }
     }
+    if (generation !== this.generation) throw new Error('Carga cancelada');
     await this.startWorker('single');
   }
 
@@ -52,10 +86,14 @@ export class StockfishEngine implements Engine {
       const worker = this.workerFactory(build === 'threaded' ? '/engine/stockfish-19.js' : '/engine/stockfish-19-single.js');
       this.worker = worker;
       let phase: 'uci' | 'ready' | 'done' = 'uci';
+      let port: MessagePort | undefined;
       const fail = (error: unknown) => {
         if (this.worker !== worker) return;
         clearTimeout(timer);
-        worker.onmessage = worker.onerror = null;
+        port?.close();
+        clearTimeout(this.searchTimer);
+        this.abortWorker = undefined;
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
         worker.terminate();
         this.worker = undefined;
         if (phase === 'done') {
@@ -92,14 +130,26 @@ export class StockfishEngine implements Engine {
         } else if (phase === 'ready' && line === 'readyok') {
           clearTimeout(timer);
           phase = 'done';
+          port?.close();
           this.activeBuild = build;
           resolve();
         } else if (/^bestmove\b/.test(line)) {
           this.finishSearch(line);
         }
       };
+      this.abortWorker = fail;
+      worker.onmessageerror = () => fail(new Error('Mensaje ilegible del motor'));
       worker.onerror = event => fail(new Error(event.message || 'Stockfish worker failed'));
       try {
+        if (build === 'single' && this.progress) {
+          const channel = new MessageChannel();
+          port = channel.port1;
+          port.onmessage = ({ data }) => {
+            if (this.worker === worker && phase === 'uci' && typeof data?.percent === 'number') this.progress?.(data.percent);
+          };
+          worker.postMessage({ progressPort: channel.port2 }, [channel.port2]);
+          this.progress(0);
+        }
         worker.postMessage('uci');
       } catch (error) {
         fail(error);
@@ -111,6 +161,7 @@ export class StockfishEngine implements Engine {
     if (!this.activeBuild) return Promise.reject(new Error('Stockfish is not ready'));
     if (this.active || this.queued) return Promise.reject(new Error('Search already pending'));
     return new Promise((resolve, reject) => {
+      this.searchTimer = setTimeout(() => this.invalidate(), movetimeMs + 5000);
       const search = { fen, movetimeMs, resolve, reject };
       if (this.draining) this.queued = search;
       else this.startSearch(search);
@@ -118,6 +169,7 @@ export class StockfishEngine implements Engine {
   }
 
   stop(): void {
+    clearTimeout(this.searchTimer);
     const stopped = new Error('Search stopped');
     this.queued?.reject(stopped);
     this.queued = undefined;
@@ -146,6 +198,7 @@ export class StockfishEngine implements Engine {
     if (!search) return;
     this.active = undefined;
     const move = parseBestMove(line);
+    clearTimeout(this.searchTimer);
     if (move) search.resolve(move);
     else search.reject(new Error('Stockfish returned ' + line));
   }

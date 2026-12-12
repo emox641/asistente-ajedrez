@@ -60,6 +60,8 @@ function fakeCtx() {
     moveTo(x: number, y: number) { cur.push({ x, y }); },
     lineTo(x: number, y: number) { cur.push({ x, y }); },
     closePath() {},
+    texts: [] as string[],
+    fillText(text: string) { ctx.texts.push(text); },
     fill() { paths.push({ op: 'fill', pts: cur, style: ctx.fillStyle }); },
     stroke() { paths.push({ op: 'stroke', pts: cur, style: ctx.strokeStyle }); },
   };
@@ -98,6 +100,15 @@ describe('drawOverlay', () => {
       expect(fills[0].style).not.toBe(fills[1].style);
     });
   }
+
+  it('rotula la pieza de una promoción recomendada (C2)', () => {
+    const { ctx } = fakeCtx();
+    drawOverlay(ctx, h, { from: 'a7', to: 'a8', promotion: 'n' }, 'white-bottom');
+    expect((ctx as any).texts).toEqual(['Caballo']);
+    const plain = fakeCtx();
+    drawOverlay(plain.ctx, h, { from: 'e2', to: 'e4' }, 'white-bottom');
+    expect((plain.ctx as any).texts).toEqual([]);
+  });
 
   it('el origen es verde y el destino azul, ambos translúcidos', () => {
     const { ctx, paths } = fakeCtx();

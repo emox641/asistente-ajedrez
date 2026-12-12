@@ -56,12 +56,12 @@ export function detectStartOrientation(grid: GridObservation): Orientation | nul
     if (rowCells(row).some((c) => c.cell !== 'empty')) return null;
   }
   const lightShare = (rows: number[]) => {
-    const cells = rows.flatMap(rowCells);
+    const cells = rows.flatMap(rowCells).filter(c => c.confidence >= MIN_CONF);
     return cells.filter((c) => c.cell === 'light').length / cells.length;
   };
   const top = lightShare([0, 1]);
   const bottom = lightShare([6, 7]);
-  if (bottom > 0.5 && top < 0.5) return 'white-bottom';
-  if (top > 0.5 && bottom < 0.5) return 'white-top';
+  if (bottom >= 0.7 && top <= 0.3) return 'white-bottom';
+  if (top >= 0.7 && bottom <= 0.3) return 'white-top';
   return null;
 }

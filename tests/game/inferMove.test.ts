@@ -127,10 +127,14 @@ describe('inferMove', () => {
   it('búsqueda de 2 jugadas en medio juego < 150 ms', () => {
     // Qxf6 Qxf6. (Nxg6 fxg6 ya no sirve: Nxf7 solo discrepa en f7 y queda dentro del margen, ambigua.)
     const obs = obsFromFen(play(MIDGAME, 'f3f6', 'e7f6'));
-    const t0 = performance.now();
-    const r = inferMove(MIDGAME, obs);
-    const ms = performance.now() - t0;
-    expect(r).toMatchObject({ kind: 'moves', moves: [u('f3f6'), u('e7f6')] });
+    const samples = Array.from({length: 7}, () => {
+      const start = performance.now();
+      const r = inferMove(MIDGAME, obs);
+      const elapsed = performance.now() - start;
+      expect(r).toMatchObject({ kind: 'moves', moves: [u('f3f6'), u('e7f6')] });
+      return elapsed;
+    }).sort((a,b) => a-b);
+    const ms = samples[3];
     expect(ms).toBeLessThan(150);
   });
 

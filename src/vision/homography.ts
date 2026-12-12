@@ -56,17 +56,26 @@ export function project(h: number[], p: Point): Point {
  * la fila de detrás y el muestreo de la franja inferior deja de ser fiable).
  */
 export const MIN_SIDE_RATIO = 0.7;
+/**
+ * Proporción mínima entre la suma de los lados horizontales y la de los verticales. Un
+ * rectángulo de 320×80 tiene los lados opuestos iguales pero las filas aplastadas: no se
+ * puede leer. Más permisivo que MIN_SIDE_RATIO porque una vista oblicua normal ya acorta
+ * el tablero en profundidad (se calibrará con vídeos reales).
+ */
+export const MIN_ASPECT_RATIO = 0.5;
 
 /**
  * Falso si el celular está demasiado inclinado: el lado lejano del tablero mide menos del
  * 70 % del lado cercano. Se comparan ambos pares de lados opuestos (arriba/abajo e
- * izquierda/derecha) para que funcione también con el celular girado.
+ * izquierda/derecha) para que funcione también con el celular girado, y la proporción
+ * ancho/alto (filas o columnas aplastadas).
  */
 export function angleOk(c: Corners): boolean {
   const len = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
   const [tl, tr, br, bl] = c;
   const ratio = (s1: number, s2: number) => Math.min(s1, s2) / Math.max(s1, s2);
   return (
+    ratio(len(tl, tr) + len(bl, br), len(tl, bl) + len(tr, br)) >= MIN_ASPECT_RATIO &&
     ratio(len(tl, tr), len(bl, br)) >= MIN_SIDE_RATIO &&
     ratio(len(tl, bl), len(tr, br)) >= MIN_SIDE_RATIO
   );

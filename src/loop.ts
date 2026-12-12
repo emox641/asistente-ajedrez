@@ -1,7 +1,7 @@
 import type { Corners, Engine, GridObservation, UciMove } from './types';
 import type { Frame } from './vision/frame';
 import { MIN_CHECKER_SCORE } from './vision/detectBoard';
-import { homographyFromCorners, project } from './vision/homography';
+import { angleOk, homographyFromCorners, project } from './vision/homography';
 
 /** Confianza mínima para contar una casilla como bien vista. */
 export const CONFIDENT = 0.5;
@@ -69,15 +69,24 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
       bands.filter(score => sign * score > 14 * MIN_CHECKER_SCORE).length >= 3));
 }
 
-/** Sparse block matching in image pixels. The outer files and ranks help distinguish
- * whole-square aliases. Reject competing translations when the image is ambiguous. */
+/** Giro máximo (grados) entre dos fotogramas que el seguimiento manual busca. */
+export const MAX_TRACK_ROTATION_DEG = 12;
+/** Con un error medio por debajo de esto la traslación pura ya explica el movimiento. */
+const TRANSLATION_ONLY_ERROR = 6;
+
+/**
+ * Sparse block matching in image pixels with a similarity transform (translation and a
+ * rotation of up to ±12° about the board centre), so a few degrees of wrist rotation keep the
+ * manual grid aligned. The outer files and ranks help distinguish whole-square aliases.
+ * Reject competing solutions when the image is ambiguous.
+ */
 export function trackPin(previous: Frame, frame: Frame, corners: Corners): Corners | null {
   const { width, height } = frame;
   if (width !== previous.width || height !== previous.height) return null;
   const h = homographyFromCorners(corners);
-  const offsets: number[] = [];
+  const xs: number[] = [];
+  const ys: number[] = [];
   const values: number[] = [];
-  let minX = width, maxX = 0, minY = height, maxY = 0;
   const gray = (data: Uint8ClampedArray, i: number) =>
     (data[i] + 2 * data[i + 1] + data[i + 2]) / 4;
   // Stagger samples across square interiors and edges instead of repeating one offset.
@@ -88,32 +97,35 @@ export function trackPin(previous: Frame, frame: Frame, corners: Corners): Corne
     });
     const x = Math.floor(p.x), y = Math.floor(p.y);
     if (!(x >= 0 && x < width && y >= 0 && y < height)) return null;
-    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
-    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
-    const offset = 4 * (y * width + x);
-    offsets.push(offset);
-    values.push(gray(previous.data, offset));
+    xs.push(x);
+    ys.push(y);
+    values.push(gray(previous.data, 4 * (y * width + x)));
   }
-  function match(dx: number, dy: number) {
+  const cx = corners.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = corners.reduce((s, p) => s + p.y, 0) / 4;
+  const n = xs.length;
+  interface Fit { dx: number; dy: number; angle: number; error: number }
+  function match(dx: number, dy: number, angle = 0): Fit {
+    const cos = Math.cos(angle), sin = Math.sin(angle);
     let error = 0;
-    if (minX + dx < 0 || maxX + dx >= width || minY + dy < 0 || maxY + dy >= height) error = Infinity;
-    else {
-      const shift = 4 * (dy * width + dx);
-      for (let i = 0; i < offsets.length; i++) {
-        error += Math.abs(gray(frame.data, offsets[i] + shift) - values[i]);
-      }
+    for (let i = 0; i < n; i++) {
+      const rx = xs[i] - cx, ry = ys[i] - cy;
+      const x = angle === 0 ? xs[i] + dx : Math.round(cx + cos * rx - sin * ry + dx);
+      const y = angle === 0 ? ys[i] + dy : Math.round(cy + sin * rx + cos * ry + dy);
+      if (x < 0 || y < 0 || x >= width || y >= height) return { dx, dy, angle, error: Infinity };
+      error += Math.abs(gray(frame.data, 4 * (y * width + x)) - values[i]);
     }
-    return { dx, dy, error: error / offsets.length };
+    return { dx, dy, angle, error: error / n };
   }
   const cell = cellSize(corners);
   const stride = Math.max(1, Math.round(cell / 6));
   const radius = Math.ceil(2.2 * cell / stride) * stride;
-  const coarse = [];
+  const coarse: Fit[] = [];
   for (let dy = -radius; dy <= radius; dy += stride) {
     for (let dx = -radius; dx <= radius; dx += stride) coarse.push(match(dx, dy));
   }
   coarse.sort((a, b) => a.error - b.error);
-  const modes: typeof coarse = [];
+  const modes: Fit[] = [];
   for (const seed of coarse) {
     if (modes.some(m => Math.hypot(m.dx - seed.dx, m.dy - seed.dy) < cell / 2)) continue;
     let best = seed;
@@ -127,10 +139,48 @@ export function trackPin(previous: Frame, frame: Frame, corners: Corners): Corne
     if (modes.length === 4) break;
   }
   modes.sort((a, b) => a.error - b.error);
+  const deg = Math.PI / 180;
+  const half = Math.max(1, Math.round(stride / 2));
+  const wide = modes[0].error > TRANSLATION_ONLY_ERROR;
+  for (let k = 0; k < modes.length; k++) {
+    let best = modes[k];
+    if (wide) {
+      // The hand also rotated: search the angle (and a local translation) around every mode.
+      const seed = best;
+      for (let a = -MAX_TRACK_ROTATION_DEG; a <= MAX_TRACK_ROTATION_DEG; a++) {
+        if (a === 0) continue;
+        for (let ty = -stride; ty <= stride; ty += half) {
+          for (let tx = -stride; tx <= stride; tx += half) {
+            const candidate = match(seed.dx + tx, seed.dy + ty, a * deg);
+            if (candidate.error < best.error) best = candidate;
+          }
+        }
+      }
+    }
+    // Always refine a fraction of a degree: small rotations would otherwise accumulate.
+    const base = best;
+    const reach = wide ? half : 1;
+    for (let da = -1; da <= 1; da += 0.25) {
+      if (da === 0 && !wide) continue;
+      for (let ty = -reach; ty <= reach; ty++) {
+        for (let tx = -reach; tx <= reach; tx++) {
+          const candidate = match(base.dx + tx, base.dy + ty, base.angle + da * deg);
+          if (candidate.error < best.error) best = candidate;
+        }
+      }
+    }
+    modes[k] = best;
+  }
+  modes.sort((a, b) => a.error - b.error);
   const best = modes[0];
   if (best.error > 30 || modes.some(m => Math.hypot(m.dx - best.dx, m.dy - best.dy) >= cell / 2
       && m.error <= best.error + 2)) return null;
-  return corners.map(p => ({ x: p.x + best.dx, y: p.y + best.dy })) as Corners;
+  if (best.angle === 0) return corners.map(p => ({ x: p.x + best.dx, y: p.y + best.dy })) as Corners;
+  const cos = Math.cos(best.angle), sin = Math.sin(best.angle);
+  return corners.map(p => ({
+    x: cx + cos * (p.x - cx) - sin * (p.y - cy) + best.dx,
+    y: cy + sin * (p.x - cx) + cos * (p.y - cy) + best.dy,
+  })) as Corners;
 }
 
 export function isObstructed(grid: GridObservation): boolean {
@@ -259,6 +309,11 @@ export class BoardLoop<F> {
     this.deps.resetStable?.();
   }
 
+  /** El periodo estable ya servido se vuelve a muestrear dentro de GATED_RETRY_MS (lectura no entendida). */
+  retryStable(): void {
+    this.retryAt = this.now() + GATED_RETRY_MS;
+  }
+
   step(frame: F): StepResult {
     const { deps } = this;
     if (this.frozen) return { corners: this._corners, stable: false, event: null };
@@ -277,15 +332,16 @@ export class BoardLoop<F> {
       verified = raw ?? this.track(frame);
     }
 
+    if (this._corners && (!verified || maxShift(verified, this._corners) > cellSize(verified) * 0.2)) deps.smoother.reset();
     this._corners = verified;
     if (verified) {
+      if (raw && !this.pinned && verified === raw) verified = deps.smoother.push(verified);
+      else deps.smoother.reset();
+      this._corners = verified;
       this.reference = { frame, corners: verified };
       this.misses = 0;
       this.lostReported = false;
-      const readable = deps.present(frame, verified);
-      // A tracked, pinned or unreadable quad is displayed directly and ends smoothing history.
-      if (readable && raw && !this.pinned) this._corners = deps.smoother.push(verified);
-      else deps.smoother.reset();
+      const readable = angleOk(verified) && deps.present(frame, verified);
       if (!readable) {
         this.served = false;
         this.retryAt = null;
@@ -296,7 +352,6 @@ export class BoardLoop<F> {
       this.lostReported = true;
       this.reference = null;
       if (this.autoUnpin) this.pinned = null;
-      deps.smoother.reset();
       void this.exclusive(() => deps.onStableGrid(null));
       event = 'lost';
     }
@@ -347,6 +402,31 @@ export class BoardLoop<F> {
   }
 }
 
+/** Lo que el bucle necesita de GameSession. */
+export interface GridConsumer {
+  readonly state: { s: string };
+  onStableGrid(grid: GridObservation | null): Promise<void>;
+  invalidateVision(): void;
+}
+
+/**
+ * `onStableGrid` de BoardLoop, igual en la app y en la reproducción: tras una rejilla que la
+ * sesión no entendió (o que aún no es la posición inicial) se vuelve a muestrear el mismo
+ * periodo estable al cabo de GATED_RETRY_MS.
+ */
+export function forwardGrid(session: () => GridConsumer, loop: () => { retryStable(): void }) {
+  return async (grid: GridObservation | null): Promise<void> => {
+    const s = session();
+    await s.onStableGrid(grid);
+    if (grid && (s.state.s === 'unresolved' || s.state.s === 'waiting-start')) loop().retryStable();
+  };
+}
+
+/** Tras cada paso: un periodo estable cuya lectura se descarta (tapado, reflejo) quita el consejo. */
+export function afterStep(session: GridConsumer, r: StepResult): void {
+  if (r.event === 'obstructed' && r.stable) session.invalidateVision();
+}
+
 function invoke(fn: () => Promise<void>): Promise<void> {
   try {
     return Promise.resolve(fn());
@@ -368,6 +448,8 @@ function cellSize(c: Corners): number {
 
 /** Margen sobre `movetimeMs` tras el que una búsqueda sin respuesta se da por fallida. */
 export const SEARCH_GRACE_MS = 5000;
+/** Tiempo máximo de un reinicio del motor (ya descargado) antes de darlo por muerto. */
+export const RECOVERY_TIMEOUT_MS = 20000;
 
 export interface EngineGuardHooks {
   /** Una búsqueda falló (no detenida por la sesión): se intenta reiniciar el motor. */
@@ -381,11 +463,13 @@ export interface EngineGuardHooks {
 /**
  * Envoltorio del motor que pasa a GameSession. GameSession, si `bestMove` falla, se queda
  * en 'thinking' hasta la siguiente observación sin cambios; aquí se detecta ese fallo (o una
- * búsqueda que no responde en `movetimeMs` + 5 s), se llama a `init()` una vez y se avisa:
- * `onRecovered` (main rearma el bucle para que la sesión reintente) u `onDead` (main muestra
- * "No se pudo cargar el motor"). Si falla otra vez antes de una búsqueda correcta no se
- * reinicia de nuevo (evita un bucle): `onDead`. Las búsquedas detenidas con `stop()` no son
- * fallos.
+ * búsqueda que no responde en `movetimeMs` + 5 s), se descarta el worker (`invalidate`) y se
+ * arranca uno nuevo con `init()` una vez; solo cuando el nuevo completa el saludo UCI se avisa
+ * `onRecovered` (main rearma el bucle para que la sesión reintente). Si el reinicio falla o no
+ * termina en 20 s: `onDead` (main muestra "No se pudo cargar el motor" y un botón para
+ * reintentar). Si falla otra vez antes de una búsqueda correcta no se reinicia de nuevo (evita
+ * un bucle): `onDead`. Las búsquedas detenidas con `stop()` no son fallos. Mientras el motor
+ * aún se descarga (`ready === false`), una búsqueda espera a que termine sin plazo.
  */
 export class GuardedEngine implements Engine {
   private stopped = new Set<number>();
@@ -400,8 +484,16 @@ export class GuardedEngine implements Engine {
     private readonly hooks: EngineGuardHooks,
   ) {}
 
+  get ready(): boolean | undefined {
+    return this.inner.ready;
+  }
+
   init(): Promise<void> {
     return this.inner.init();
+  }
+
+  invalidate(): void {
+    this.inner.invalidate?.();
   }
 
   stop(): void {
@@ -409,15 +501,29 @@ export class GuardedEngine implements Engine {
     this.inner.stop();
   }
 
-  bestMove(fen: string, movetimeMs: number): Promise<UciMove> {
+  async bestMove(fen: string, movetimeMs: number): Promise<UciMove> {
     const id = ++this.seq;
     this.current = id;
+    try {
+      if (this.inner.ready === false) {
+        // Descarga en curso (o reinicio): se espera sin plazo; un fallo de carga lo gestiona main.
+        await this.inner.init();
+        if (this.stopped.has(id) || this.current !== id) throw new Error('Search stopped');
+      }
+      return await this.search(id, fen, movetimeMs);
+    } finally {
+      this.stopped.delete(id);
+      if (this.current === id) this.current = 0;
+    }
+  }
+
+  private search(id: number, fen: string, movetimeMs: number): Promise<UciMove> {
     return new Promise<UciMove>((resolve, reject) => {
       let done = false;
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
-        this.inner.stop();
+        if (!this.inner.invalidate) this.inner.stop();
         this.fail(id);
         reject(new Error('El motor no respondió'));
       }, movetimeMs + SEARCH_GRACE_MS);
@@ -436,10 +542,7 @@ export class GuardedEngine implements Engine {
           if (!this.stopped.has(id)) this.fail(id);
           reject(err);
         },
-      ).finally(() => {
-        this.stopped.delete(id);
-        if (this.current === id) this.current = 0;
-      });
+      );
     });
   }
 
@@ -448,12 +551,12 @@ export class GuardedEngine implements Engine {
     this.hooks.onFailure?.();
     if (this.recovering) return;
     if (this.retried) {
+      this.inner.invalidate?.();
       this.hooks.onDead();
       return;
     }
     this.retried = true;
     this.recovering = true;
-    const timer = setTimeout(() => finish(false), 20000);
     let settled = false;
     const finish = (recovered: boolean) => {
       if (settled) return;
@@ -463,6 +566,9 @@ export class GuardedEngine implements Engine {
       if (recovered) this.hooks.onRecovered();
       else this.hooks.onDead();
     };
+    const timer = setTimeout(() => finish(false), RECOVERY_TIMEOUT_MS);
+    // El worker colgado o roto se descarta siempre: el reinicio saluda a uno nuevo.
+    this.inner.invalidate?.();
     invoke(() => this.inner.init()).then(() => finish(true), () => finish(false));
   }
 }
