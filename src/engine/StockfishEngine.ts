@@ -69,19 +69,25 @@ export class StockfishEngine implements Engine {
           reject(error);
         }
       };
-      const timer = setTimeout(() => fail(new Error('Stockfish timed out waiting for uciok')), 8000);
+      const timer = build === 'threaded'
+        ? setTimeout(() => fail(new Error('Stockfish timed out waiting for uciok')), 8000)
+        : undefined;
       worker.onmessage = ({ data }) => {
         if (this.worker !== worker || typeof data !== 'string') return;
         const line = data.trim();
         if (phase === 'uci' && line === 'uciok') {
           clearTimeout(timer);
           phase = 'ready';
-          if (build === 'threaded') {
-            const threads = Math.max(1, Math.min((navigator.hardwareConcurrency || 1) - 1, 4));
-            worker.postMessage('setoption name Threads value ' + threads);
+          try {
+            if (build === 'threaded') {
+              const threads = Math.max(1, Math.min((navigator.hardwareConcurrency || 1) - 1, 4));
+              worker.postMessage('setoption name Threads value ' + threads);
+            }
+            worker.postMessage('setoption name Hash value 64');
+            worker.postMessage('isready');
+          } catch (error) {
+            fail(error);
           }
-          worker.postMessage('setoption name Hash value 64');
-          worker.postMessage('isready');
         } else if (phase === 'ready' && line === 'readyok') {
           phase = 'done';
           this.activeBuild = build;

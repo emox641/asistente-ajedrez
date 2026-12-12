@@ -57,6 +57,19 @@ it.each(['error', 'timeout'] as const)('falls back to single after threaded %s',
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it.each(['direct', 'fallback'] as const)('waits 60000 ms for the %s single build', async path => {
+  vi.useFakeTimers();
+  const fallback = path === 'fallback';
+  const { emit, second, engine, init } = setup(fallback);
+  if (fallback) await vi.advanceTimersByTimeAsync(8000);
+  const respond = fallback ? second.emit : emit;
+  vi.advanceTimersByTime(60000);
+  respond('uciok');
+  respond('readyok');
+  await init;
+  expect(engine.build).toBe('single');
+});
+
 it('rejects when both builds fail', async () => {
   const { worker, second, init, engine, workerFactory } = setup(true);
   const rejected = expect(init).rejects.toThrow('single failed');
