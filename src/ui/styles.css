@@ -1,0 +1,88 @@
+.chess-panel {
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right))
+    max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+  background: #fcfaf5;
+  color: #182e27;
+  font: 1rem/1.35 system-ui, sans-serif;
+}
+
+.chess-panel button {
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid #76887f;
+  border-radius: 6px;
+  color: inherit;
+  background: white;
+  font: inherit;
+  touch-action: manipulation;
+}
+
+.chess-panel button:focus-visible {
+  outline: 3px solid #003e91;
+  outline-offset: -3px;
+}
+
+.chess-setup fieldset {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 0;
+}
+
+.chess-setup legend {
+  margin-bottom: 6px;
+  font-weight: 650;
+}
+
+.chess-setup [aria-pressed="true"] {
+  background: #174e3d;
+  color: white;
+}
+
+.chess-mini {
+  overflow-x: auto;
+}
+
+.chess-grid {
+  display: grid;
+  width: clamp(352px, 100%, 400px);
+  grid-template-columns: repeat(8, 1fr);
+  margin-inline: auto;
+}
+
+.chess-grid .chess-cell {
+  aspect-ratio: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: #f1e7d5;
+  color: #15251f;
+  opacity: 1;
+  -webkit-text-fill-color: currentColor;
+  font: 32px/1 "Apple Symbols", "Segoe UI Symbol", serif;
+  font-variant-emoji: text;
+}
+
+.chess-grid .dark { background-color: #ada38e; }
+.chess-grid [data-highlight="from"], .chess-grid [aria-pressed="true"] {
+  box-shadow: inset 0 0 0 100px rgb(38 188 98 / 50%);
+}
+.chess-grid [data-highlight="to"] {
+  box-shadow: inset 0 0 0 100px rgb(45 136 241 / 50%);
+}
+
+.chess-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.chess-actions:empty { display: none; }
+.chess-status small:not([hidden]) { display: block; }
+.chess-status p { margin: 4px 0; }

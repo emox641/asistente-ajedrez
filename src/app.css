@@ -1,0 +1,122 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: #0d1512;
+  overscroll-behavior: none;
+}
+
+#app {
+  height: 100%;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.app-camera {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 200px;
+  background: #000;
+  overflow: hidden;
+}
+
+.app-video,
+.app-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.app-video {
+  object-fit: cover;
+}
+
+.app-overlay {
+  touch-action: none;
+  pointer-events: none;
+}
+
+.app-overlay.is-editable {
+  pointer-events: auto;
+}
+
+.app-panel {
+  flex: 0 0 auto;
+  max-height: 60dvh;
+  overflow-y: auto;
+  background: #fcfaf5;
+}
+
+.app-error {
+  margin: 0;
+  padding: 8px max(10px, env(safe-area-inset-left));
+  background: #8f1d1d;
+  color: white;
+  font: 600 1rem/1.35 system-ui, sans-serif;
+}
+
+.app-hint {
+  margin: 0;
+  padding: 6px max(10px, env(safe-area-inset-left));
+  background: #fff4c2;
+  color: #4a3b00;
+  font: 600 0.95rem/1.35 system-ui, sans-serif;
+}
+
+.app-setup {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(13 21 18 / 85%);
+}
+
+.app-setup[hidden],
+.app-engine,
+.app-decision,
+.app-about {
+  margin: 0;
+  padding: 6px max(10px, env(safe-area-inset-left));
+  background: #fcfaf5;
+  color: #182e27;
+  font: 1rem/1.35 system-ui, sans-serif;
+}
+
+.app-decision:empty {
+  display: none;
+}
+
+.app-decision button,
+.app-engine-retry,
+.chess-promotion button {
+  min-width: 44px;
+  min-height: 44px;
+  margin: 4px 6px 4px 0;
+  font: inherit;
+}
+
+.chess-promotion button[aria-pressed='true'] {
+  background: #182e27;
+  color: #fcfaf5;
+}
+
+.app-engine[hidden],
+.app-engine-retry[hidden],
+.app-error[hidden],
+.app-hint[hidden],
+.app-board[hidden],
+.app-correction[hidden] {
+  display: none;
+}
+
+.app-setup > .chess-panel {
+  border-radius: 10px;
+}
