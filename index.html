@@ -29,6 +29,22 @@
           }
           box.textContent += msg + '\n';
         }
+        // Registro de pasos de arranque guardado en el teléfono: si Safari cierra la página
+        // (p. ej. por memoria), al volver a abrirla se muestra hasta dónde llegó.
+        var KEY = 'boot-steps';
+        var prev = null;
+        try { prev = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {}
+        if (prev && prev.steps && prev.steps.length && !prev.closedOk) {
+          var last = prev.steps[prev.steps.length - 1];
+          window.addEventListener('DOMContentLoaded', function () {
+            show('La vez anterior la app se cerró sola. Último paso: "' + last + '" (' + prev.steps.join(' → ') + ')');
+          });
+        }
+        var log = { steps: [], closedOk: false };
+        function save() { try { localStorage.setItem(KEY, JSON.stringify(log)); } catch (e) {} }
+        window.__bootStep = function (s) { log.steps.push(s); save(); };
+        window.addEventListener('pagehide', function () { log.closedOk = true; save(); });
+        save();
         window.addEventListener('error', function (e) {
           show('Error: ' + (e.message || e) + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : ''));
         });

@@ -265,3 +265,15 @@ it('informa del progreso de descarga del build de un hilo', async () => {
   port.close();
   engine.invalidate();
 });
+
+it('usa directamente el motor de un hilo cuando no se prefiere el multihilo (iPhone)', () => {
+  vi.stubGlobal('crossOriginIsolated', true);
+  vi.stubGlobal('navigator', { hardwareConcurrency: 6 });
+  const { worker } = fakeWorker();
+  const workerFactory = vi.fn<(_url: string) => Worker>().mockReturnValue(worker as unknown as Worker);
+  const engine = new StockfishEngine({ workerFactory, preferThreaded: false });
+  void engine.init().catch(() => {});
+  expect(workerFactory).toHaveBeenCalledWith('/engine/stockfish-19-single.js');
+  expect(workerFactory).toHaveBeenCalledTimes(1);
+  engine.invalidate();
+});

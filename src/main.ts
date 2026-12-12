@@ -124,7 +124,15 @@ function engineDead(): void {
   engineRetry.hidden = false;
   showError(ENGINE_ERROR);
 }
-const stockfish = new StockfishEngine({ onProgress: engineProgress });
+/** Deja constancia del paso de arranque (ver el diagnóstico de index.html). */
+function bootStep(step: string): void {
+  (window as unknown as { __bootStep?: (s: string) => void }).__bootStep?.(step);
+}
+
+/** iPhone/iPad (también iPadOS que se presenta como Mac). */
+const UA = navigator.userAgent ?? '';
+const IS_IOS = /iPhone|iPad|iPod/.test(UA) || (UA.includes('Macintosh') && navigator.maxTouchPoints > 1);
+const stockfish = new StockfishEngine({ onProgress: engineProgress, preferThreaded: !IS_IOS });
 // Lo que recibe GameSession: si una búsqueda falla o no responde, descarta el worker y arranca
 // uno nuevo una vez; así nunca se queda en "Pensando…" sin aviso.
 const engine = new GuardedEngine(stockfish, {
@@ -140,6 +148,7 @@ async function loadEngine(): Promise<void> {
   try {
     await stockfish.init();
     if (id !== engineLoad) return;
+    bootStep('motor listo (' + stockfish.build + ')');
     engineReady();
     loop.rearm();
   } catch (err) {
@@ -157,15 +166,25 @@ engineRetry.onclick = () => {
   stockfish.invalidate(); // descarta la carga atascada y empieza otra
   void loadEngine();
 };
-void loadEngine();
+bootStep('cargando visión');
 const cvReady = loadCv().then(
-  () => true,
+  () => {
+    bootStep('visión lista');
+    return true;
+  },
   (err) => {
     console.error(err);
+    bootStep('visión falló');
     showError('No se pudo cargar la visión');
     return false;
   },
 );
+// El motor se carga DESPUÉS de la visión: compilar los dos a la vez dispara la memoria y
+// Safari en iPhone cierra la página (pantalla en blanco).
+void cvReady.then(() => {
+  bootStep('cargando motor');
+  return loadEngine();
+});
 
 // ---------- Estado ----------
 let player: Color = 'w';
@@ -551,6 +570,7 @@ const watchdog = new FrameWatchdog();
 /** Generación de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
 let chain = 0;
 let lastVideoTime = -1;
+let firstFrameLogged = false;
 
 function onFrame(gen: number): void {
   if (gen !== chain) return;
@@ -559,6 +579,10 @@ function onFrame(gen: number): void {
     try {
       const frame = grabFrame();
       if (frame) {
+        if (!firstFrameLogged) {
+          firstFrameLogged = true;
+          bootStep('procesando fotogramas');
+        }
         const r = loop.step(frame);
         afterStep(session, r);
         status.showAngleHint(r.corners !== null && !angleOk(r.corners));
@@ -644,9 +668,11 @@ function watch(): void {
 // ---------- Arranque ----------
 async function main(): Promise<void> {
   await chooseSetup();
+  bootStep('abriendo cámara');
   requestAnimationFrame(watch);
   try {
     await camera.start();
+    bootStep('cámara abierta');
     watchdog.frame(performance.now());
     restartChain();
   } catch (err) {

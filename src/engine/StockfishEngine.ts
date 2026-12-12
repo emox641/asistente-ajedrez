@@ -24,12 +24,16 @@ export class StockfishEngine implements Engine {
   private searchTimer?: ReturnType<typeof setTimeout>;
   private generation = 0;
   private progress?: (fraction: number) => void;
+  private preferThreaded: boolean;
 
   /**
    * @param onProgress fracción descargada (0..1) del build de un hilo mientras se carga.
+   * @param preferThreaded intentar primero el build multihilo (falso en iPhone/iPad: su memoria
+   *   compartida, sumada a OpenCV y la cámara, hace que Safari cierre la página).
    */
-  constructor({ onProgress, workerFactory = url => new Worker(url) }: { workerFactory?: WorkerFactory; onProgress?: (fraction: number) => void } = {}) {
+  constructor({ onProgress, workerFactory = url => new Worker(url), preferThreaded = true }: { workerFactory?: WorkerFactory; onProgress?: (fraction: number) => void; preferThreaded?: boolean } = {}) {
     this.progress = onProgress;
+    this.preferThreaded = preferThreaded;
     this.workerFactory = workerFactory;
   }
 
@@ -69,7 +73,7 @@ export class StockfishEngine implements Engine {
 
   private async initialize(): Promise<void> {
     const generation = this.generation;
-    if (globalThis.crossOriginIsolated === true) {
+    if (this.preferThreaded && globalThis.crossOriginIsolated === true) {
       try {
         await this.startWorker('threaded');
         return;
