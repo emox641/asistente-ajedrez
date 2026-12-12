@@ -3,7 +3,7 @@ import './app.css';
 import { CameraKeeper, FrameWatchdog } from './camera';
 import { StockfishEngine } from './engine/StockfishEngine';
 import { GameSession, type SessionState } from './game/GameSession';
-import { BoardLoop, boardPresentAt, GuardedEngine } from './loop';
+import { BoardLoop, boardPresentAt, trackPin, GuardedEngine } from './loop';
 import { CornerSmoother } from './overlay/CornerSmoother';
 import { drawGrid, drawHandles, drawOverlay, nearestCorner } from './overlay/drawOverlay';
 import { fitTransform, toFrame, type FitTransform } from './overlay/viewport';
@@ -133,6 +133,7 @@ const stability = new StabilityDetector();
 const loop = new BoardLoop<Frame>({
   detect: detectBoard,
   present: boardPresentAt,
+  trackPin,
   sample: (f, c) => sampleSquares(f, c, mode),
   stable: (f, c) => stability.push(f, c),
   onStableGrid: (g) => session.onStableGrid(g),
@@ -264,7 +265,7 @@ function defaultCorners(): Corners {
 /** Esquinas que se pueden editar ahora (detectadas o, si no hay, un cuadrado inicial). */
 function editableCorners(): Corners | null {
   if (!frameW) return null;
-  return dragCorners ?? loop.corners ?? defaultCorners();
+  return dragCorners ?? loop.corners ?? loop.editablePin ?? defaultCorners();
 }
 
 function draw(): void {
@@ -330,7 +331,7 @@ canvas.addEventListener('pointermove', (e) => {
 });
 const endDrag = () => {
   if (dragIndex < 0 || !dragCorners) return;
-  loop.pin(dragCorners); // fijadas: se usan como prev del seguimiento
+  loop.pin(dragCorners, grabFrame()); // fijadas: se usan como prev del seguimiento
   dragIndex = -1;
   dragCorners = null;
 };
@@ -380,6 +381,7 @@ function restartChain(): void {
 }
 
 const camera = new CameraKeeper(video, {
+  onAttached: () => watchdog.watchFrames(performance.now()),
   onReconnecting: () => {
     chain++;
     setHint(RECONNECTING, true);
@@ -413,6 +415,7 @@ function watch(): void {
 // ---------- Arranque ----------
 async function main(): Promise<void> {
   await chooseSetup();
+  requestAnimationFrame(watch);
   try {
     await camera.start();
     watchdog.frame(performance.now());
@@ -422,7 +425,6 @@ async function main(): Promise<void> {
     showError('No se pudo abrir la cámara');
     watchdog.armRetry(performance.now());
   }
-  requestAnimationFrame(watch);
   [processingReady] = await Promise.all([cvReady, engineReady]);
 }
 

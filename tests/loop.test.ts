@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BoardLoop, boardPresentAt, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { BoardLoop, boardPresentAt, trackPin, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
 import type { Engine, UciMove } from '../src/types';
 import type { Corners, GridObservation } from '../src/types';
 
@@ -225,7 +225,7 @@ describe('BoardLoop', () => {
     for (let i = 0; i < LOST_FRAMES - 1; i++) t.loop.step(i);
     expect(t.deps.detect.mock.calls.every((c) => c[1] !== null)).toBe(true);
     expect(t.deps.detect.mock.calls[0][1]).toEqual(pinned);
-    expect(t.loop.corners).toEqual(pinned);
+    expect(t.loop.corners).toBeNull();
     expect(t.calls).toHaveLength(0);
     t.loop.step(LOST_FRAMES);
     expect(t.calls).toEqual([null]);
@@ -233,6 +233,7 @@ describe('BoardLoop', () => {
     expect(t.loop.isPinned).toBe(false);
     // Re-adquisición normal (sin prev).
     found = shift(C, 40);
+    t.deps.present.mockReturnValue(true);
     t.deps.detect.mockClear();
     t.loop.step(100);
     expect(t.deps.detect).toHaveBeenCalledWith(100, null);
@@ -275,7 +276,7 @@ describe('BoardLoop', () => {
     for (let i = 0; i < 2 * LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toEqual([null]);
     expect(t.loop.isPinned).toBe(true);
-    expect(t.loop.corners).toEqual(C);
+    expect(t.loop.editablePin).toEqual(C);
     await tick();
     t.deps.present.mockReturnValue(true);
     t.setStable(true);
@@ -324,6 +325,80 @@ describe('BoardLoop', () => {
     expect(t.calls).toHaveLength(2);
   });
 
+  const manual: Corners = [{ x: 30, y: 30 }, { x: 110, y: 30 }, { x: 110, y: 110 }, { x: 30, y: 110 }];
+  function board(dx: number, covered = false, firstCoveredFile = 0) {
+    const width = 160;
+    const data = new Uint8ClampedArray(width * width * 4).fill(128);
+    for (let y = 0; y < 80; y++) {
+      for (let x = 0; x < 80; x++) {
+        const col = Math.floor(x / 10);
+        const row = Math.floor(y / 10);
+        const piece = (row < 2 || row > 5) && Math.hypot(x % 10 - 5, y % 10 - 5) < 3;
+        const value = covered && col >= firstCoveredFile && col < firstCoveredFile + 4 ? 128 : piece ? (row < 2 ? 8 : 248) : (row + col) % 2 ? 40 : 200;
+        const i = ((30 + y) * width + 30 + dx + x) * 4;
+        data.fill(value, i, i + 3);
+      }
+    }
+    return { width, height: width, data };
+  }
+
+  it.each([10, 20])('tracks a horizontal shift of %i px before sampling or drawing', dx => {
+    const t = setup({ detect: () => null });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(manual);
+    loop.step(board(0));
+    t.setStable(true);
+    const frame = board(dx);
+    expect(loop.step(frame).event).toBe('grid');
+    const moved = manual.map(p => ({ x: p.x + dx, y: p.y }));
+    expect(loop.corners).toEqual(moved);
+    expect(t.deps.sample).toHaveBeenCalledWith(frame, moved);
+  });
+
+  it('tracks motion between releasing a handle and processing the next frame', () => {
+    const t = setup({ detect: () => null });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(manual, board(0));
+    t.setStable(true);
+    const frame = board(-20);
+    const moved = manual.map(p => ({ x: p.x - 20, y: p.y }));
+    expect(loop.step(frame).corners).toEqual(moved);
+    expect(t.deps.sample).toHaveBeenCalledWith(frame, moved);
+  });
+
+  it.each([0, 1, 2, 3, 4])('rejects four covered files starting at file %i after auto-unpin', first => {
+    let detected: Corners | null = manual;
+    const t = setup({ detect: () => detected });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(manual);
+    loop.setAutoUnpin(true);
+    loop.step(board(0));
+    expect(loop.isPinned).toBe(false);
+    detected = null;
+    t.setStable(true);
+    const frame = board(0, true, first);
+    expect(boardPresentAt(frame, manual)).toBe(false);
+    loop.step(frame);
+    expect(t.calls).toEqual([]);
+    expect(loop.corners).toBeNull();
+  });
+
+  it.each([{ detection: null }, { detection: manual }])('blocks a four-file cover with pieces even with detection $detection', ({ detection }) => {
+    const t = setup({ detect: () => detection });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(manual);
+    loop.step(board(0));
+    loop.setAutoUnpin(true);
+    t.setStable(true);
+    for (let i = 0; i < LOST_FRAMES + 2; i++) {
+      expect(boardPresentAt(board(0, true), manual)).toBe(false);
+      loop.step(board(0, true));
+      expect(loop.corners).toBeNull();
+    }
+    expect(t.deps.sample).not.toHaveBeenCalled();
+    expect(t.calls).toEqual([null]);
+  });
+
   it('exclusive serializa las acciones del usuario con las llamadas a la sesión', async () => {
     const t = setup();
     t.block();
@@ -359,6 +434,25 @@ describe('GuardedEngine', () => {
     });
     return { g, events };
   }
+
+  it('declares a stalled recovery dead once even if init later resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred();
+      const inner = fakeEngine();
+      inner.bestMove.mockRejectedValue(new Error('worker died'));
+      inner.init.mockReturnValue(pending.promise);
+      const { g, events } = guard(inner);
+      await expect(g.bestMove('fen', 100)).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(events).toEqual(['failure', 'dead']);
+      pending.resolve();
+      await Promise.resolve();
+      expect(events).toEqual(['failure', 'dead']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('deja pasar las búsquedas correctas', async () => {
     const inner = fakeEngine();

@@ -8,7 +8,7 @@ export const CAMERA_CONSTRAINTS: MediaStreamConstraints = {
  * reproducirse sin pantalla completa. Lanza si no hay permiso, no hay cámara o la página no
  * es un contexto seguro (sin HTTPS `navigator.mediaDevices` no existe).
  */
-export async function startCamera(video: HTMLVideoElement): Promise<void> {
+export async function startCamera(video: HTMLVideoElement, onAttached?: () => void): Promise<void> {
   const media = navigator.mediaDevices;
   if (!media?.getUserMedia) throw new Error('La API de cámara no está disponible (¿falta HTTPS?)');
   const stream = await media.getUserMedia(CAMERA_CONSTRAINTS);
@@ -18,10 +18,22 @@ export async function startCamera(video: HTMLVideoElement): Promise<void> {
   video.setAttribute('muted', '');
   video.autoplay = true;
   video.srcObject = stream;
-  await video.play();
+  onAttached?.();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      video.play(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('La cámara no inició la reproducción')), 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface CameraKeeperHooks {
+  onAttached?(): void;
   onReconnecting(): void;
   onReconnected(): void;
   onError(err: unknown): void;
@@ -78,8 +90,10 @@ export class CameraKeeper {
         this.stopTracks();
       }
       try {
-        await startCamera(this.video);
-        this.watch();
+        await startCamera(this.video, () => {
+          this.watch();
+          this.hooks.onAttached?.();
+        });
         if (reconnect) this.hooks.onReconnected();
       } catch (err) {
         this.stopTracks();
@@ -153,6 +167,10 @@ export class FrameWatchdog {
 
   frame(now: number): void {
     this.retryDelay = STALL_MS;
+    this.watchFrames(now);
+  }
+
+  watchFrames(now: number): void {
     this.retryAt = null;
     this.last = now;
     this.kicks = 0;

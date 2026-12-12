@@ -27,7 +27,8 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
     return false;
   }
   const luminance: number[] = [];
-  let score = 0;
+  const rowScores = [0, 0, 0, 0];
+  const colScores = [0, 0, 0, 0];
   for (let row = 0; row < 8; row++) {
     for (let col = 0; col < 8; col++) {
       // Las cuatro esquinas interiores suelen quedar libres incluso con piezas.
@@ -46,13 +47,79 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
       const lum = (samples[1] + samples[2]) / 2;
       const i = luminance.length;
       const parity = (row + col) % 2 ? -1 : 1;
-      for (const neighbor of [col ? luminance[i - 1] : lum, row ? luminance[i - 8] : lum]) {
-        if (Math.abs(lum - neighbor) >= 10) score += parity * Math.sign(lum - neighbor);
-      }
+      const contrast = (neighbor: number) => Math.abs(lum - neighbor) >= 10 ? parity * Math.sign(lum - neighbor) : 0;
+      if (col) rowScores[row >> 1] += contrast(luminance[i - 1]);
+      if (row) colScores[col >> 1] += contrast(luminance[i - 8]);
       luminance.push(lum);
     }
   }
-  return Math.abs(score) / 112 >= MIN_CHECKER_SCORE;
+  // En cada banda hay dos líneas de siete pares interiores. La polaridad debe coincidir.
+  return [1, -1].some(sign => [rowScores, colScores].every(bands =>
+    bands.filter(score => sign * score > 14 * MIN_CHECKER_SCORE).length >= 3));
+}
+
+/** Sparse block matching in image pixels. The outer files and ranks help distinguish
+ * whole-square aliases. Reject competing translations when the image is ambiguous. */
+export function trackPin(previous: Frame, frame: Frame, corners: Corners): Corners | null {
+  const { width, height } = frame;
+  if (width !== previous.width || height !== previous.height) return null;
+  const h = homographyFromCorners(corners);
+  const offsets: number[] = [];
+  const values: number[] = [];
+  let minX = width, maxX = 0, minY = height, maxY = 0;
+  const gray = (data: Uint8ClampedArray, i: number) =>
+    (data[i] + 2 * data[i + 1] + data[i + 2]) / 4;
+  // Stagger samples across square interiors and edges instead of repeating one offset.
+  for (let i = 0; i < 256; i++) {
+    const p = project(h, {
+      x: ((i % 16) + ((i * 47) % 251) / 251) / 2,
+      y: (Math.floor(i / 16) + ((i * 97) % 251) / 251) / 2,
+    });
+    const x = Math.floor(p.x), y = Math.floor(p.y);
+    if (!(x >= 0 && x < width && y >= 0 && y < height)) return null;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    const offset = 4 * (y * width + x);
+    offsets.push(offset);
+    values.push(gray(previous.data, offset));
+  }
+  function match(dx: number, dy: number) {
+    let error = 0;
+    if (minX + dx < 0 || maxX + dx >= width || minY + dy < 0 || maxY + dy >= height) error = Infinity;
+    else {
+      const shift = 4 * (dy * width + dx);
+      for (let i = 0; i < offsets.length; i++) {
+        error += Math.abs(gray(frame.data, offsets[i] + shift) - values[i]);
+      }
+    }
+    return { dx, dy, error: error / offsets.length };
+  }
+  const cell = cellSize(corners);
+  const stride = Math.max(1, Math.round(cell / 6));
+  const radius = Math.ceil(2.2 * cell / stride) * stride;
+  const coarse = [];
+  for (let dy = -radius; dy <= radius; dy += stride) {
+    for (let dx = -radius; dx <= radius; dx += stride) coarse.push(match(dx, dy));
+  }
+  coarse.sort((a, b) => a.error - b.error);
+  const modes: typeof coarse = [];
+  for (const seed of coarse) {
+    if (modes.some(m => Math.hypot(m.dx - seed.dx, m.dy - seed.dy) < cell / 2)) continue;
+    let best = seed;
+    for (let y = 1 - stride; y < stride; y++) {
+      for (let x = 1 - stride; x < stride; x++) {
+        const candidate = match(seed.dx + x, seed.dy + y);
+        if (candidate.error < best.error) best = candidate;
+      }
+    }
+    modes.push(best);
+    if (modes.length === 4) break;
+  }
+  modes.sort((a, b) => a.error - b.error);
+  const best = modes[0];
+  if (best.error > 30 || modes.some(m => Math.hypot(m.dx - best.dx, m.dy - best.dy) >= cell / 2
+      && m.error <= best.error + 2)) return null;
+  return corners.map(p => ({ x: p.x + best.dx, y: p.y + best.dy })) as Corners;
 }
 
 export function isObstructed(grid: GridObservation): boolean {
@@ -64,6 +131,7 @@ export function isObstructed(grid: GridObservation): boolean {
 /** Dependencias del bucle (la visión y la sesión reales en main.ts; falsas en las pruebas). */
 export interface LoopDeps<F> {
   detect(frame: F, prev: Corners | null): Corners | null;
+  trackPin?(previous: F, frame: F, corners: Corners): Corners | null;
   present(frame: F, corners: Corners): boolean;
   sample(frame: F, corners: Corners): GridObservation;
   /** StabilityDetector.push: estable con estas esquinas, o null si no hay tablero. */
@@ -114,6 +182,7 @@ export interface StepResult {
 export class BoardLoop<F> {
   private _corners: Corners | null = null;
   private pinned: Corners | null = null;
+  private pinFrame: F | null = null;
   private misses = 0;
   private lostReported = false;
   private lostPending = false;
@@ -132,6 +201,10 @@ export class BoardLoop<F> {
     return this._corners;
   }
 
+  get editablePin(): Corners | null {
+    return this.pinned;
+  }
+
   get isPinned(): boolean {
     return this.pinned !== null;
   }
@@ -142,7 +215,8 @@ export class BoardLoop<F> {
   }
 
   /** Fija las esquinas arrastradas a mano. */
-  pin(c: Corners): void {
+  pin(c: Corners, frame: F | null = null): void {
+    this.pinFrame = frame !== null && this.deps.present(frame, c) ? frame : null;
     this.pinned = c.map((p) => ({ x: p.x, y: p.y })) as Corners;
     this._corners = this.pinned;
     this.deps.smoother.reset();
@@ -152,6 +226,7 @@ export class BoardLoop<F> {
   }
 
   unpin(): void {
+    this.pinFrame = null;
     this.pinned = null;
   }
 
@@ -179,22 +254,36 @@ export class BoardLoop<F> {
     const prev = this._corners ?? this.pinned;
     let raw = deps.detect(frame, prev);
     if (this.pinned) {
-      if (raw && prev && maxShift(raw, prev) > PIN_SNAP_CELLS * cellSize(prev)) raw = null;
-      else if (raw && this.autoUnpin) this.pinned = null; // el seguimiento normal ya lo encuentra
-    } else if (!raw && prev) {
-      raw = deps.detect(frame, null); // re-adquisición
+      const tracked = this.pinFrame !== null && deps.trackPin
+        ? deps.trackPin(this.pinFrame, frame, this.pinned)
+        : this.pinned;
+      if (tracked && deps.present(frame, tracked)) {
+        const matches = raw && maxShift(raw, tracked) <= PIN_SNAP_CELLS * cellSize(tracked);
+        this.pinned = raw && matches ? raw : tracked;
+        this._corners = this.pinned;
+        this.pinFrame = frame;
+        if (matches && this.autoUnpin) this.unpin();
+      } else {
+        this._corners = null;
+      }
+    } else {
+      if (!raw && prev) raw = deps.detect(frame, null);
+      const candidate = raw ?? prev;
+      if (candidate && !deps.present(frame, candidate)) {
+        raw = null;
+        this._corners = null;
+      }
+      if (raw) this._corners = deps.smoother.push(raw);
     }
 
-    const missingAtPin = this.pinned !== null && !raw && !deps.present(frame, prev!);
-    if (raw || (this.pinned && !missingAtPin)) {
+    if (this._corners && (this.pinned || raw)) {
       this.misses = 0;
       this.lostReported = false;
-      if (raw) this._corners = deps.smoother.push(raw);
     } else {
       this.misses++;
       if (this.misses >= LOST_FRAMES && !this.lostReported) {
         this.lostReported = true;
-        if (this.autoUnpin) this.pinned = null;
+        if (this.autoUnpin) this.unpin();
         if (!this.pinned) this._corners = null;
         deps.smoother.reset();
         this.reportLost();
@@ -202,7 +291,7 @@ export class BoardLoop<F> {
       }
     }
 
-    const stable = deps.stable(frame, missingAtPin ? null : this._corners);
+    const stable = deps.stable(frame, this._corners);
     if (!stable || !this._corners) {
       this.served = false;
       this.retryAt = null;
@@ -364,15 +453,16 @@ export class GuardedEngine implements Engine {
     }
     this.retried = true;
     this.recovering = true;
-    this.inner.init().then(
-      () => {
-        this.recovering = false;
-        this.hooks.onRecovered();
-      },
-      () => {
-        this.recovering = false;
-        this.hooks.onDead();
-      },
-    );
+    const timer = setTimeout(() => finish(false), 20000);
+    let settled = false;
+    const finish = (recovered: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      this.recovering = false;
+      if (recovered) this.hooks.onRecovered();
+      else this.hooks.onDead();
+    };
+    invoke(() => this.inner.init()).then(() => finish(true), () => finish(false));
   }
 }

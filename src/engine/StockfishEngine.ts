@@ -69,7 +69,7 @@ export class StockfishEngine implements Engine {
           reject(error);
         }
       };
-      const timer = build === 'threaded'
+      let timer = build === 'threaded'
         ? setTimeout(() => fail(new Error('Stockfish timed out waiting for uciok')), 8000)
         : undefined;
       worker.onmessage = ({ data }) => {
@@ -78,6 +78,7 @@ export class StockfishEngine implements Engine {
         if (phase === 'uci' && line === 'uciok') {
           clearTimeout(timer);
           phase = 'ready';
+          timer = setTimeout(() => fail(new Error('Stockfish timed out waiting for readyok')), 10000);
           try {
             if (build === 'threaded') {
               const threads = Math.max(1, Math.min((navigator.hardwareConcurrency || 1) - 1, 4));
@@ -89,6 +90,7 @@ export class StockfishEngine implements Engine {
             fail(error);
           }
         } else if (phase === 'ready' && line === 'readyok') {
+          clearTimeout(timer);
           phase = 'done';
           this.activeBuild = build;
           resolve();

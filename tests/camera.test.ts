@@ -123,6 +123,32 @@ describe('CameraKeeper', () => {
     return { keeper, streams, getUserMedia, events, doc, video };
   }
 
+  it('waits for permission indefinitely, then bounds pending playback to three seconds', async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    const first = fakeStream();
+    let grant!: (stream: MediaStream) => void;
+    t.getUserMedia.mockImplementationOnce(() => new Promise(resolve => { grant = resolve; }));
+    vi.mocked(t.video.play).mockImplementationOnce(() => new Promise(() => {}));
+    const failed = vi.fn();
+    const start = t.keeper.start().catch(failed);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(failed).not.toHaveBeenCalled();
+    grant(first.stream);
+    await vi.advanceTimersByTimeAsync(0);
+    first.track.dispatchEvent(new Event('mute'));
+    expect(t.keeper.waitingForUnmute).toBe(true);
+    first.track.dispatchEvent(new Event('unmute'));
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(failed).toHaveBeenCalledOnce();
+    await start;
+    expect(first.track.stop).toHaveBeenCalledOnce();
+    await t.keeper.restart();
+    expect(t.events).toEqual(['reconnecting', 'reconnected']);
+  });
+
   it('al terminar la pista, para las pistas viejas y vuelve a abrir la cámara', async () => {
     const t = setup();
     await t.keeper.start();
