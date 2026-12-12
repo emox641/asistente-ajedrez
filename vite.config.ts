@@ -1,5 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import basicSsl from '@vitejs/plugin-basic-ssl';
+import { VitePWA } from 'vite-plugin-pwa';
+import { pwaOptions } from './pwa.config.ts';
 
 const isolationHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -11,7 +13,7 @@ const isolationHeaders = {
 const https = process.env.HTTPS === '1';
 
 export default defineConfig({
-  plugins: https ? [basicSsl()] : [],
+  plugins: [https && basicSsl(), VitePWA(pwaOptions)],
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
   test: {
