@@ -10,6 +10,9 @@ export const TRACK_MAX_SHIFT = 0.08;
 /** Puntuación mínima de "parece un tablero de ajedrez" (alternancia claro/oscuro). */
 export const MIN_CHECKER_SCORE = 0.5;
 
+/** Bound embind Mat handles created by MatVector.get on highly fragmented frames. */
+const MAX_CONTOURS = 2048;
+
 /** Cuadrilátero candidato con su puntuación de tablero (para depurar y ajustar). */
 export interface BoardCandidate {
   corners: Corners;
@@ -69,7 +72,11 @@ export function boardCandidates(frame: Frame, prev: Corners | null): BoardCandid
     cv.dilate(edges, edges, kernel);
     cv.findContours(edges, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
 
-    for (let i = 0; i < contours.size(); i++) {
+    const count = contours.size();
+    // Native extraction is bounded by the capture size. Reject clutter before
+    // creating thousands of JS/wasm handles for predominantly tiny contours.
+    if (count > MAX_CONTOURS) return candidates;
+    for (let i = 0; i < count; i++) {
       const each = new MatScope();
       try {
         const cnt = each.add(contours.get(i));
@@ -79,7 +86,7 @@ export function boardCandidates(frame: Frame, prev: Corners | null): BoardCandid
         if (!quad) continue;
         const area = polygonArea(quad);
         if (area < minArea) continue;
-        const pts = contourPoints(cnt);
+        const pts: Int32Array = cnt.data32S;
         const refined = refineCorners(refineCorners(quad, pts), pts);
         if (!isConvex(refined) || polygonArea(refined) < minArea) continue;
         if (prev && maxCornerShift(refined, prev) > TRACK_MAX_SHIFT * diag) continue;
@@ -118,13 +125,6 @@ function quadFromContour(cv: CV, cnt: any): Corners | null {
   }
 }
 
-function contourPoints(cnt: any): Point[] {
-  const d: Int32Array = cnt.data32S;
-  const pts: Point[] = [];
-  for (let i = 0; i < d.length; i += 2) pts.push({ x: d[i], y: d[i + 1] });
-  return pts;
-}
-
 /** Ordena 4 puntos como TL, TR, BR, BL (sentido horario en la imagen, empezando arriba-izquierda). */
 export function orderCorners(pts: Point[]): Corners {
   const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
@@ -144,7 +144,7 @@ interface Line {
  * Reajusta cada lado con una recta (mínimos cuadrados totales) sobre los puntos del
  * contorno a poca distancia del lado, lejos de las esquinas, y corta las rectas vecinas.
  */
-function refineCorners(c: Corners, pts: Point[]): Corners {
+function refineCorners(c: Corners, pts: Int32Array): Corners {
   const lines: Line[] = [];
   for (let k = 0; k < 4; k++) {
     const a = c[k];
@@ -152,15 +152,29 @@ function refineCorners(c: Corners, pts: Point[]): Corners {
     const len = Math.hypot(b.x - a.x, b.y - a.y);
     const d = { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
     const tol = Math.max(3, 0.02 * len);
-    const near: Point[] = [];
-    for (const p of pts) {
-      const rx = p.x - a.x;
-      const ry = p.y - a.y;
+    // Accumulate line-fit moments directly in the contour view. RETR_LIST can
+    // yield long contours in noise; keep JS scratch independent of their length.
+    let n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+    for (let i = 0; i < pts.length; i += 2) {
+      const rx = pts[i] - a.x;
+      const ry = pts[i + 1] - a.y;
       const t = rx * d.x + ry * d.y;
       const dist = Math.abs(rx * d.y - ry * d.x);
-      if (dist <= tol && t >= 0.08 * len && t <= 0.92 * len) near.push(p);
+      if (dist > tol || t < 0.08 * len || t > 0.92 * len) continue;
+      n++;
+      sx += rx;
+      sy += ry;
+      sxx += rx * rx;
+      sxy += rx * ry;
+      syy += ry * ry;
     }
-    lines.push(near.length >= Math.max(10, 0.2 * len) ? fitLine(near) : { p: a, d });
+    if (n < Math.max(10, 0.2 * len)) {
+      lines.push({ p: a, d });
+      continue;
+    }
+    const mx = sx / n, my = sy / n;
+    const angle = 0.5 * Math.atan2(2 * (sxy - sx * my), sxx - sx * mx - (syy - sy * my));
+    lines.push({ p: { x: a.x + mx, y: a.y + my }, d: { x: Math.cos(angle), y: Math.sin(angle) } });
   }
   const out: Point[] = [];
   for (let k = 0; k < 4; k++) {
@@ -168,24 +182,6 @@ function refineCorners(c: Corners, pts: Point[]): Corners {
     out.push(q ?? c[k]);
   }
   return out as Corners;
-}
-
-function fitLine(pts: Point[]): Line {
-  const n = pts.length;
-  const mx = pts.reduce((s, p) => s + p.x, 0) / n;
-  const my = pts.reduce((s, p) => s + p.y, 0) / n;
-  let sxx = 0;
-  let sxy = 0;
-  let syy = 0;
-  for (const p of pts) {
-    const dx = p.x - mx;
-    const dy = p.y - my;
-    sxx += dx * dx;
-    sxy += dx * dy;
-    syy += dy * dy;
-  }
-  const angle = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-  return { p: { x: mx, y: my }, d: { x: Math.cos(angle), y: Math.sin(angle) } };
 }
 
 function intersect(l1: Line, l2: Line): Point | null {
@@ -212,15 +208,17 @@ function checkerScore(cv: CV, gray: any, c: Corners): number {
     h[6] * k, h[7] * k, (h[6] + h[7]) * 0.5 * k + h[8],
   ];
   const scope = new MatScope();
-  let data: Uint8Array;
   try {
     const m = scope.add(cv.matFromArray(3, 3, cv.CV_64F, inv));
     const rect = scope.add(new cv.Mat());
     cv.warpPerspective(gray, rect, m, new cv.Size(N, N), cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE);
-    data = new Uint8Array(rect.data);
+    return luminanceScore(rect.data, S, N);
   } finally {
     scope.release();
   }
+}
+
+function luminanceScore(data: Uint8Array, S: number, N: number): number {
   const lum: number[] = [];
   for (let row = 0; row < 8; row++) {
     for (let col = 0; col < 8; col++) {

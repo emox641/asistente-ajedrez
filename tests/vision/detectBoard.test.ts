@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { loadCv } from '../../src/vision/cv';
+import { getCv, loadCv } from '../../src/vision/cv';
 import { detectBoard } from '../../src/vision/detectBoard';
-import { boardTopdown, boardPerspective, noBoard, emptyCells } from '../fixtures/make';
+import { boardTopdown, boardPerspective, noBoard, emptyCells, noiseFrames } from '../fixtures/make';
 import type { Corners } from '../../src/types';
 
 beforeAll(async () => {
@@ -37,6 +37,20 @@ describe('detectBoard', () => {
   it('imagen sin tablero (con un rectángulo liso grande) → null', () => {
     expect(detectBoard(noBoard().frame, null)).toBeNull();
   });
+
+  it('reuses the warmed wasm heap across noisy 640x360 frames', () => {
+    const cv = getCv();
+    const meter = new cv.Mat(1, 1, cv.CV_8U);
+    const frames = noiseFrames(640, 360);
+    try {
+      for (let i = 0; i < 10; i++) detectBoard(frames.next().value, null);
+      const capacity = meter.data.buffer.byteLength;
+      for (let i = 0; i < 100; i++) expect(detectBoard(frames.next().value, null)).toBeNull();
+      expect(meter.data.buffer.byteLength).toBe(capacity);
+    } finally {
+      meter.delete();
+    }
+  }, 30_000);
 
   it('con esquinas previas cercanas sigue al tablero', () => {
     const { frame, corners } = boardPerspective();

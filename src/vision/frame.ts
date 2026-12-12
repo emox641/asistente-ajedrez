@@ -7,3 +7,12 @@ export interface Frame {
   width: number;
   height: number;
 }
+
+/** Bound capture and contour extraction in either camera orientation. */
+export function processingSize(videoWidth: number, videoHeight: number) {
+  const scale = Math.min(1, 640 / Math.max(videoWidth, videoHeight));
+  return {
+    width: Math.max(1, Math.round(videoWidth * scale)),
+    height: Math.max(1, Math.round(videoHeight * scale)),
+  };
+}

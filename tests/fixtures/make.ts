@@ -390,3 +390,16 @@ export function meanRgbAt(frame: Frame, p: Point, r = 6): Rgb {
   }
   return [acc[0] / n, acc[1] / n, acc[2] / n];
 }
+
+/** Independent opaque grayscale noise frames from a reproducible PRNG stream. */
+export function* noiseFrames(width: number, height: number, seed = 1): Generator<Frame, never> {
+  while (true) {
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < data.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      data[i] = data[i + 1] = data[i + 2] = seed >>> 24;
+      data[i + 3] = 255;
+    }
+    yield { width, height, data };
+  }
+}

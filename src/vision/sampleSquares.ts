@@ -107,8 +107,6 @@ export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetr
     h[6] * k, h[7] * k, (h[6] + h[7]) * 0.5 * k + h[8],
   ];
 
-  let grayData: Uint8Array;
-  let edgeData: Uint8Array;
   const scope = new MatScope();
   try {
     const rgba = matFromFrame(cv, frame, scope);
@@ -122,19 +120,18 @@ export function measureSquares(frame: Frame, c: Corners, mode: Mode): SquareMetr
     const ksize = mode === 'screen' ? 5 : 3;
     cv.GaussianBlur(rect, blurred, new cv.Size(ksize, ksize), 0);
     cv.Canny(blurred, edges, CANNY_LOW, CANNY_HIGH);
-    grayData = new Uint8Array(rect.data);
-    edgeData = new Uint8Array(edges.data);
+    const grayData = rect.data;
+    const edgeData = edges.data;
+    const out: SquareMetrics[] = [];
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        out.push(measureSquare(grayData, edgeData, N, S, row, col, mode));
+      }
+    }
+    return out;
   } finally {
     scope.release();
   }
-
-  const out: SquareMetrics[] = [];
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      out.push(measureSquare(grayData, edgeData, N, S, row, col, mode));
-    }
-  }
-  return out;
 }
 
 function measureSquare(

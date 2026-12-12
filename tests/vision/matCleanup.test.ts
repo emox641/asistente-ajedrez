@@ -2,7 +2,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { getCv, loadCv, matFromFrame, MatScope } from '../../src/vision/cv';
 import { detectBoard } from '../../src/vision/detectBoard';
 import { sampleSquares } from '../../src/vision/sampleSquares';
-import { boardPerspective, boardTopdown } from '../fixtures/make';
+import { boardPerspective, boardTopdown, noiseFrames } from '../fixtures/make';
 
 beforeAll(async () => {
   await loadCv();
@@ -105,6 +105,14 @@ describe('limpieza de Mat en los caminos de excepción (I5)', () => {
     expect(() => matFromFrame(getCv(), { ...frame, data: frame.data.subarray(4) }, scope)).toThrow(/bytes/);
     expect(t.allocs).toBe(0);
     scope.release();
+  });
+
+  it('releases a cluttered frame before wrapping individual native contours', () => {
+    const noisy = noiseFrames(640, 360).next().value;
+    const t = run({});
+    expect(detectBoard(noisy, null)).toBeNull();
+    expect(t.tracked()).toBeLessThan(10);
+    expect(t.leaks()).toBe(0);
   });
 
   it('sin fallos cada objeto reservado se borra una vez', () => {
