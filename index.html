@@ -12,6 +12,36 @@
   </head>
   <body>
     <div id="app"></div>
+    <script>
+      // Diagnóstico de arranque: si algo falla en el teléfono, se muestra en pantalla
+      // en vez de dejar la página en blanco.
+      (function () {
+        function show(msg) {
+          var box = document.getElementById('boot-error');
+          if (!box) {
+            box = document.createElement('pre');
+            box.id = 'boot-error';
+            box.style.cssText =
+              'position:fixed;left:0;right:0;bottom:0;z-index:99999;margin:0;padding:12px;' +
+              'max-height:50vh;overflow:auto;background:#8f1d1d;color:#fff;font:13px/1.4 monospace;' +
+              'white-space:pre-wrap;word-break:break-word';
+            (document.body || document.documentElement).appendChild(box);
+          }
+          box.textContent += msg + '\n';
+        }
+        window.addEventListener('error', function (e) {
+          show('Error: ' + (e.message || e) + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : ''));
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e.reason;
+          show('Error: ' + (r && (r.stack || r.message) ? r.message || r.stack : String(r)));
+        });
+        setTimeout(function () {
+          var app = document.getElementById('app');
+          if (app && !app.firstChild) show('La app no arrancó en 10 s. Navegador: ' + navigator.userAgent);
+        }, 10000);
+      })();
+    </script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
