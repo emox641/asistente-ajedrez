@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BoardLoop, boardPresentAt, trackPin, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { CornerSmoother } from '../src/overlay/CornerSmoother';
 import { loadCv } from '../src/vision/cv';
 import { sampleSquares } from '../src/vision/sampleSquares';
 import type { Frame } from '../src/vision/frame';
@@ -29,7 +30,7 @@ function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confid
   let pending: ReturnType<typeof deferred> | null = null;
   const deps = {
     detect: vi.fn((_f: unknown, prev: Corners | null) => (opts.detect ? opts.detect(prev) : C)),
-    trackPin: vi.fn((_previous: unknown, _current: unknown, corners: Corners) => corners),
+    trackPin: vi.fn((_previous: unknown, _current: unknown, corners: Corners): Corners | null => corners),
     sample: vi.fn(() => grid(opts.confident ?? 64)),
     present: vi.fn(() => true),
     stable: vi.fn((_f: unknown, c: Corners | null) => stable && c !== null),
@@ -182,10 +183,11 @@ describe('BoardLoop', () => {
     const t = setup({ detect: () => (seen ? C : null) });
     t.loop.step(0);
     seen = false;
+    t.deps.trackPin.mockReturnValue(null);
     for (let i = 1; i < LOST_FRAMES; i++) {
       t.loop.step(i);
-      expect(t.loop.corners).toEqual(C); // mantiene las esquinas previas
-      expect(t.deps.stable).toHaveBeenLastCalledWith(i, C);
+      expect(t.loop.corners).toBeNull();
+      expect(t.deps.stable).toHaveBeenLastCalledWith(i, null);
     }
     expect(t.calls).toHaveLength(0);
     t.loop.step(LOST_FRAMES);
@@ -211,6 +213,7 @@ describe('BoardLoop', () => {
     t.setStable(true);
     t.loop.step(0);
     seen = false;
+    t.deps.trackPin.mockReturnValue(null);
     for (let i = 1; i <= LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toHaveLength(1);
     await t.release();
@@ -268,21 +271,26 @@ describe('BoardLoop', () => {
       loop.setAutoUnpin(true);
     }
     frame.data.fill(128);
+    t.deps.trackPin.mockReturnValue(null);
     for (let i = 1; i < LOST_FRAMES; i++) expect(loop.step(frame).event).toBeNull();
     expect(loop.step(frame).event).toBe('lost');
     expect(loop.isPinned).toBe(false);
   });
 
   it('conserva las esquinas editables durante una pérdida real en waiting-start', async () => {
-    const t = setup({ detect: () => null });
+    let detection: Corners | null = null;
+    const t = setup({ detect: () => detection });
     t.loop.pin(C, 0);
-    t.deps.present.mockReturnValue(false);
+    t.deps.trackPin.mockReturnValue(null);
     for (let i = 0; i < 2 * LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toEqual([null]);
     expect(t.loop.isPinned).toBe(true);
     expect(t.loop.editablePin).toEqual(C);
     await tick();
-    t.deps.present.mockReturnValue(true);
+    const attempts = t.deps.trackPin.mock.calls.length;
+    t.loop.step(29);
+    expect(t.deps.trackPin).toHaveBeenCalledTimes(attempts);
+    detection = C;
     t.setStable(true);
     expect(t.loop.step(30).event).toBe('grid');
   });
@@ -385,6 +393,94 @@ describe('BoardLoop', () => {
     }
   });
 
+  function motionProbe() {
+    let detection: Corners | null = manual;
+    const t = setup({ detect: () => detection });
+    const sample = vi.fn((frame: Frame, corners: Corners) => sampleSquares(frame, corners, 'screen'));
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin, sample, smoother: new CornerSmoother() });
+    loop.pin(manual, board(0));
+    loop.setAutoUnpin(true);
+    loop.step(board(0));
+    expect(loop.isPinned).toBe(false);
+    loop.step(board(0)); // Seed the contour smoother before the outage.
+    detection = null;
+    return { ...t, loop, sample, detectAt: (c: Corners) => { detection = c; } };
+  }
+
+  it('draws and samples the reacquired contour at x=48 after nine tracked frames', async () => {
+    await loadCv();
+    const t = motionProbe();
+    for (let dx = 2; dx <= 18; dx += 2) {
+      expect(t.loop.step(board(dx)).corners?.[0].x).toBeCloseTo(30 + dx);
+    }
+    const moved = manual.map(p => ({ x: p.x + 18, y: p.y })) as Corners;
+    t.detectAt(moved);
+    t.setStable(true);
+    const frame = board(18);
+    const result = t.loop.step(frame);
+    expect(result.corners).toEqual(moved);
+    expect(t.sample).toHaveBeenCalledWith(frame, moved);
+    expect(result.event).toBe('grid');
+  });
+
+  it('keeps tracking cycling translations throughout a contour outage', async () => {
+    await loadCv();
+    const t = motionProbe();
+    for (let i = 1; i <= 2 * LOST_FRAMES; i++) {
+      const dx = i % 3;
+      expect(t.loop.step(board(dx)).corners?.[0].x).toBe(30 + dx);
+    }
+    t.setStable(true);
+    expect(t.loop.step(board(0)).event).toBe('grid');
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it('serves the visible dark-piece cluster with an exact contour', async () => {
+    await loadCv();
+    const frame = board(0);
+    for (let y = 0; y < 20; y++) {
+      for (let x = 40; x < 80; x++) {
+        const col = Math.floor(x / 10), row = Math.floor(y / 10);
+        const occupied = row === 1 || col === 5 || col === 6;
+        const disc = occupied && Math.hypot(x % 10 - 5, y % 10 - 5) < 4.4;
+        const offset = 4 * ((30 + y) * frame.width + 30 + x);
+        frame.data.fill(disc ? 8 : (row + col) % 2 ? 40 : 200, offset, offset + 3);
+      }
+    }
+    const t = setup({ detect: () => manual });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt,
+      sample: (f: Frame, c: Corners) => sampleSquares(f, c, 'screen') });
+    t.setStable(true);
+    for (let i = 0; i <= LOST_FRAMES; i++) loop.step(frame);
+    expect(t.calls).toEqual([sampleSquares(frame, manual, 'screen')]);
+    expect(loop.corners).toEqual(manual);
+  });
+
+  it('suppresses sampling during localized glare and resumes when it clears', async () => {
+    const wood = board(0);
+    const glare = board(0);
+    for (let y = 0; y < 80; y++) {
+      for (let x = 0; x < 80; x++) {
+        const offset = 4 * ((30 + y) * wood.width + 30 + x);
+        const grain = wood.data[offset] + 12 * Math.sin(x / 4 + y / 12);
+        wood.data.fill(grain, offset, offset + 3);
+        const spot = 480 * Math.exp(-((x - 20) ** 2 + (y - 20) ** 2) / (2 * 20 ** 2));
+        glare.data.fill(grain + spot, offset, offset + 3);
+      }
+    }
+    const t = setup({ detect: () => manual });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt });
+    t.setStable(true);
+    expect(loop.step(wood).event).toBe('grid');
+    await tick();
+    for (let i = 0; i <= LOST_FRAMES; i++) {
+      expect(loop.step(glare)).toMatchObject({ corners: manual, event: 'obstructed' });
+    }
+    expect(t.deps.sample).toHaveBeenCalledTimes(1);
+    expect(loop.step(wood).event).toBe('grid');
+    expect(t.calls).toEqual([grid(64), grid(64)]);
+  });
+
   it.each([[0, 0], [4, 0], [0, 4], [4, 4]])('rejects a gray quadrant at file %i, rank %i', (col, row) => {
     const frame = board(0);
     for (let y = 30 + 10 * row; y < 70 + 10 * row; y++) {
@@ -395,13 +491,12 @@ describe('BoardLoop', () => {
     const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
     loop.pin(manual, board(0));
     t.setStable(true);
-    for (let i = 1; i < LOST_FRAMES; i++) {
-      expect(loop.step(frame).corners).toBeNull();
+    for (let i = 0; i <= LOST_FRAMES; i++) {
+      expect(loop.step(frame)).toMatchObject({ corners: manual, event: 'obstructed' });
       expect(t.calls).toEqual([]);
     }
-    expect(loop.step(frame).event).toBe('lost');
     expect(t.deps.sample).not.toHaveBeenCalled();
-    expect(t.calls).toEqual([null]);
+    expect(t.calls).toEqual([]);
   });
 
   it('tracks motion between releasing a handle and processing the next frame', () => {
@@ -442,10 +537,10 @@ describe('BoardLoop', () => {
     for (let i = 0; i < LOST_FRAMES + 2; i++) {
       expect(boardPresentAt(board(0, true), manual)).toBe(false);
       loop.step(board(0, true));
-      expect(loop.corners).toBeNull();
+      expect(loop.corners).toEqual(detection);
     }
     expect(t.deps.sample).not.toHaveBeenCalled();
-    expect(t.calls).toEqual([null]);
+    expect(t.calls).toEqual(detection ? [] : [null]);
   });
 
   it('exclusive serializa las acciones del usuario con las llamadas a la sesión', async () => {

@@ -34,8 +34,8 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
     for (let col = 0; col < 8; col++) {
       // Las cuatro esquinas interiores suelen quedar libres incluso con piezas.
       const samples: number[] = [];
-      for (const dy of [0.2, 0.8]) {
-        for (const dx of [0.2, 0.8]) {
+      for (const dy of [0.15, 0.85]) {
+        for (const dx of [0.15, 0.85]) {
           const p = project(h, { x: col + dx, y: row + dy });
           const x = Math.floor(p.x);
           const y = Math.floor(p.y);
@@ -157,7 +157,7 @@ export interface LoopDeps<F> {
 
 export type StepEvent =
   | 'grid' // se envió una rejilla estable a la sesión
-  | 'obstructed' // estable pero obstruido: se saltó la inferencia
+  | 'obstructed' // geometría verificada pero lectura insuficiente: se saltó la inferencia
   | 'busy' // estable pero hay una llamada en curso: se servirá al terminar si sigue estable
   | 'lost' // el tablero acaba de darse por perdido
   | null;
@@ -177,7 +177,7 @@ export interface StepResult {
  *   una vez y se reinicia el suavizado.
  * - Esquinas fijadas a mano: son el `prev` del seguimiento. Solo se acepta una detección que
  *   quede a menos de 0.2 casillas de las esquinas actuales (sigue el pulso, no salta a otro
- *   cuadrilátero); si no, se comprueba el patrón en la zona fijada. Tras 10 ausencias el
+ *   cuadrilátero); si no, se usa la traslación verificada. Tras 10 ausencias el
  *   tablero se da por perdido, conservando las asas en waiting-start. Con `setAutoUnpin(true)` (la partida ya
  *   empezó) se sueltan en cuanto una detección coincide.
  * - Congelado (`freeze(true)`, p. ej. con una corrección abierta) no se detecta nada ni se
@@ -185,6 +185,8 @@ export interface StepResult {
  * - Estabilidad: `onStableGrid` solo una vez por periodo estable (en la transición), y nunca
  *   dos llamadas a la sesión a la vez. Un periodo que llega con una llamada en curso no se
  *   da por servido: se atiende en el primer fotograma estable tras terminarla.
+ * - Una geometría verificada conserva la referencia y corta la racha de pérdidas. Si falla
+ *   la lectura de los cuadrantes, se dibuja el contorno y se suspende el muestreo.
  * - Puerta de inferencia: si la rejilla tiene menos de 48 casillas con confianza ≥ 0.5 no se
  *   llama a la sesión; mientras siga estable se vuelve a muestrear cada segundo.
  * - `rearm()`: el periodo estable actual vuelve a contar como no servido y se reinicia la
@@ -196,7 +198,6 @@ export class BoardLoop<F> {
   private reference: { frame: F; corners: Corners } | null = null;
   private misses = 0;
   private lostReported = false;
-  private lostPending = false;
   private served = false;
   /** Momento a partir del cual se vuelve a muestrear un periodo obstruido (null = no). */
   private retryAt: number | null = null;
@@ -264,47 +265,40 @@ export class BoardLoop<F> {
     let event: StepEvent = null;
     const prev = this._corners ?? this.pinned;
     let raw = deps.detect(frame, prev);
+    let verified: Corners | null;
     if (this.pinned) {
       const tracked = this.track(frame);
-      // Without a reference image, only a matching detection can confirm the manual quad.
-      const anchor = this.reference && deps.trackPin ? tracked : this.pinned;
-      const matches = raw && anchor && maxShift(raw, anchor) <= PIN_SNAP_CELLS * cellSize(anchor);
-      const candidate = matches ? raw : tracked;
-      if (candidate && deps.present(frame, candidate)) {
-        this.pinned = candidate;
-        this._corners = candidate;
-        this.reference = { frame, corners: candidate };
-        if (matches && this.autoUnpin) this.pinned = null;
-      } else {
-        this._corners = null;
-      }
+      const anchor = tracked ?? this.pinned;
+      const matches = raw && maxShift(raw, anchor) <= PIN_SNAP_CELLS * cellSize(anchor);
+      verified = matches ? raw : tracked;
+      if (verified) this.pinned = matches && this.autoUnpin ? null : verified;
     } else {
       if (!raw && prev) raw = deps.detect(frame, null);
-      const candidate = raw ?? this.track(frame);
-      if (candidate && deps.present(frame, candidate)) {
-        this.reference = { frame, corners: candidate };
-        this._corners = raw ? deps.smoother.push(raw) : candidate;
-      } else {
-        this._corners = null;
-      }
+      verified = raw ?? this.track(frame);
     }
 
-    if (this._corners && (this.pinned || raw)) {
+    this._corners = verified;
+    if (verified) {
+      this.reference = { frame, corners: verified };
       this.misses = 0;
       this.lostReported = false;
-    } else {
-      this.misses++;
-      if (this.misses >= LOST_FRAMES && !this.lostReported) {
-        this.lostReported = true;
-        if (this.autoUnpin) this.unpin();
-        if (!this.pinned) {
-          this.reference = null;
-          this._corners = null;
-        }
-        deps.smoother.reset();
-        this.reportLost();
-        event = 'lost';
+      const readable = deps.present(frame, verified);
+      // A tracked, pinned or unreadable quad is displayed directly and ends smoothing history.
+      if (readable && raw && !this.pinned) this._corners = deps.smoother.push(verified);
+      else deps.smoother.reset();
+      if (!readable) {
+        this.served = false;
+        this.retryAt = null;
+        deps.stable(frame, null);
+        return { corners: verified, stable: false, event: 'obstructed' };
       }
+    } else if (++this.misses >= LOST_FRAMES && !this.lostReported) {
+      this.lostReported = true;
+      this.reference = null;
+      if (this.autoUnpin) this.pinned = null;
+      deps.smoother.reset();
+      void this.exclusive(() => deps.onStableGrid(null));
+      event = 'lost';
     }
 
     const stable = deps.stable(frame, this._corners);
@@ -339,7 +333,6 @@ export class BoardLoop<F> {
     });
     this.tail = run.then(() => {
       this.inFlight--;
-      this.flushLost();
     });
     return this.tail;
   }
@@ -351,20 +344,6 @@ export class BoardLoop<F> {
 
   private now(): number {
     return this.deps.now ? this.deps.now() : performance.now();
-  }
-
-  private reportLost(): void {
-    if (this.busy) {
-      this.lostPending = true;
-      return;
-    }
-    void this.exclusive(() => this.deps.onStableGrid(null));
-  }
-
-  private flushLost(): void {
-    if (!this.lostPending || this.busy) return;
-    this.lostPending = false;
-    if (this.lostReported) void this.exclusive(() => this.deps.onStableGrid(null));
   }
 }
 
