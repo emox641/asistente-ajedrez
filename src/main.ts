@@ -461,7 +461,9 @@ function grabFrame(): Frame | null {
   if (!vw || !vh) return null;
   const h = Math.round((vh * FRAME_W) / vw);
   if (!grabCanvas) {
-    grabCanvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(FRAME_W, h) : document.createElement('canvas');
+    // En iPhone se usa un lienzo normal: Safari pierde memoria al pasar vídeo una y otra vez
+    // por un OffscreenCanvas y acaba cerrando la página.
+    grabCanvas = !IS_IOS && typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(FRAME_W, h) : document.createElement('canvas');
     grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true }) as Ctx2D | null;
   }
   if (!grabCtx) return null;
@@ -571,11 +573,19 @@ const watchdog = new FrameWatchdog();
 let chain = 0;
 let lastVideoTime = -1;
 let firstFrameLogged = false;
+let lastProcessed = -Infinity;
+/** Máximo de fotogramas analizados por segundo: 15 en iPhone, 30 en el resto. */
+const PROCESS_INTERVAL_MS = IS_IOS ? 1000 / 15 : 1000 / 30;
 
 function onFrame(gen: number): void {
   if (gen !== chain) return;
-  watchdog.frame(performance.now());
-  if (processingReady && !paused && dragIndex < 0) {
+  const now = performance.now();
+  watchdog.frame(now);
+  // Limita cuántos fotogramas se analizan por segundo (la cámara puede dar 60): menos
+  // memoria y calor, sobre todo en iPhone, donde Safari cierra la página si se pasa.
+  const due = now - lastProcessed >= PROCESS_INTERVAL_MS;
+  if (due && processingReady && !paused && dragIndex < 0) {
+    lastProcessed = now;
     try {
       const frame = grabFrame();
       if (frame) {

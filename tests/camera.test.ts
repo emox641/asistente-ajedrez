@@ -85,7 +85,7 @@ describe('startCamera', () => {
     const play = vi.spyOn(video, 'play').mockResolvedValue();
     await startCamera(video);
     expect(getUserMedia).toHaveBeenCalledWith({
-      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } },
+      video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false,
     });
     expect(CAMERA_CONSTRAINTS.audio).toBe(false);
