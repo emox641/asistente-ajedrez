@@ -4,7 +4,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { Chess } from 'chess.js';
 import { loadCv } from '../src/vision/cv';
 import { replayFrames, extractFrames, parsePgnMoves } from '../tools/replay';
-import { positionSequence } from './fixtures/sequence';
+import { boardPresentAt } from '../src/loop';
+import { boardTopdown, boardPerspective } from './fixtures/make';
+import { cellsFromFen, positionSequence } from './fixtures/sequence';
 
 const PGN = readFileSync('testdata/partida.pgn', 'utf8');
 
@@ -31,6 +33,16 @@ describe('testdata/partida.pgn', () => {
 describe('replayFrames (sintético, sin vídeos)', () => {
   const PLIES = 6;
   const { fens } = parsePgnMoves(PGN);
+
+  it('verifies checker presence in both fixtures at every replay position', () => {
+    for (const fen of fens) {
+      const cells = cellsFromFen(fen);
+      for (const render of [boardTopdown, boardPerspective]) {
+        const { frame, corners } = render(cells);
+        expect(boardPresentAt(frame, corners), fen).toBe(true);
+      }
+    }
+  });
 
   it('pantalla (chess.com): las primeras jugadas se aceptan todas y bien', async () => {
     const r = await replayFrames(positionSequence(fens.slice(0, PLIES + 1)), PGN, { mode: 'screen', player: 'w', maxPlies: PLIES });

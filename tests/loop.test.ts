@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BoardLoop, boardPresentAt, trackPin, GATED_RETRY_MS, GuardedEngine, LOST_FRAMES, MIN_CONFIDENT_SQUARES, isObstructed } from '../src/loop';
+import { loadCv } from '../src/vision/cv';
+import { sampleSquares } from '../src/vision/sampleSquares';
+import type { Frame } from '../src/vision/frame';
 import type { Engine, UciMove } from '../src/types';
 import type { Corners, GridObservation } from '../src/types';
 
@@ -26,6 +29,7 @@ function setup(opts: { detect?: (prev: Corners | null) => Corners | null; confid
   let pending: ReturnType<typeof deferred> | null = null;
   const deps = {
     detect: vi.fn((_f: unknown, prev: Corners | null) => (opts.detect ? opts.detect(prev) : C)),
+    trackPin: vi.fn((_previous: unknown, _current: unknown, corners: Corners) => corners),
     sample: vi.fn(() => grid(opts.confident ?? 64)),
     present: vi.fn(() => true),
     stable: vi.fn((_f: unknown, c: Corners | null) => stable && c !== null),
@@ -220,7 +224,7 @@ describe('BoardLoop', () => {
     const t = setup({ detect: () => found });
     t.deps.present.mockReturnValue(false);
     t.loop.setAutoUnpin(true);
-    t.loop.pin(pinned);
+    t.loop.pin(pinned, 0);
     expect(t.loop.corners).toEqual(pinned);
     for (let i = 0; i < LOST_FRAMES - 1; i++) t.loop.step(i);
     expect(t.deps.detect.mock.calls.every((c) => c[1] !== null)).toBe(true);
@@ -251,7 +255,7 @@ describe('BoardLoop', () => {
     }
     const t = setup({ detect: () => detection });
     const loop = new BoardLoop({ ...t.deps, present: boardPresentAt });
-    loop.pin(C);
+    loop.pin(C, frame);
     for (let period = 0; period < 3; period++) {
       t.setStable(false);
       loop.step(frame);
@@ -271,8 +275,8 @@ describe('BoardLoop', () => {
 
   it('conserva las esquinas editables durante una pérdida real en waiting-start', async () => {
     const t = setup({ detect: () => null });
+    t.loop.pin(C, 0);
     t.deps.present.mockReturnValue(false);
-    t.loop.pin(C);
     for (let i = 0; i < 2 * LOST_FRAMES; i++) t.loop.step(i);
     expect(t.calls).toEqual([null]);
     expect(t.loop.isPinned).toBe(true);
@@ -286,7 +290,7 @@ describe('BoardLoop', () => {
   it('fuera de waiting-start suelta las esquinas en cuanto una detección coincide', () => {
     let next: Corners = shift(C, 30);
     const t = setup({ detect: () => next });
-    t.loop.pin(C);
+    t.loop.pin(C, 0);
     t.loop.setAutoUnpin(true);
     t.loop.step(0);
     expect(t.loop.isPinned).toBe(true); // no coincide: sigue fijada
@@ -300,7 +304,7 @@ describe('BoardLoop', () => {
     // C mide 100 px de lado: casilla de 12.5 px, umbral 0.2 casillas = 2.5 px.
     let next: Corners = shift(C, 6); // 6 px: otro cuadrilátero (p. ej. el marco)
     const t = setup({ detect: () => next });
-    t.loop.pin(C);
+    t.loop.pin(C, 0);
     t.loop.step(0);
     expect(t.loop.corners).toEqual(C);
     next = shift(C, 1); // temblor de la mano
@@ -319,7 +323,7 @@ describe('BoardLoop', () => {
     t.loop.step(0);
     expect(t.calls).toHaveLength(1);
     await tick();
-    t.loop.pin(shift(C, 3));
+    t.loop.pin(shift(C, 3), 0);
     expect(t.deps.smoother.reset).toHaveBeenCalled();
     t.loop.step(1);
     expect(t.calls).toHaveLength(2);
@@ -345,7 +349,7 @@ describe('BoardLoop', () => {
   it.each([10, 20])('tracks a horizontal shift of %i px before sampling or drawing', dx => {
     const t = setup({ detect: () => null });
     const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
-    loop.pin(manual);
+    loop.pin(manual, board(0));
     loop.step(board(0));
     t.setStable(true);
     const frame = board(dx);
@@ -353,6 +357,51 @@ describe('BoardLoop', () => {
     const moved = manual.map(p => ({ x: p.x + dx, y: p.y }));
     expect(loop.corners).toEqual(moved);
     expect(t.deps.sample).toHaveBeenCalledWith(frame, moved);
+  });
+
+  it.each([10, 20])('verifies a %i px shift on the first miss after auto-unpin', async dx => {
+    await loadCv();
+    let detected: Corners | null = manual;
+    const t = setup({ detect: () => detected });
+    const sample = vi.fn((f: Frame, c: Corners) => sampleSquares(f, c, 'screen'));
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin, sample });
+    loop.pin(manual, board(0));
+    loop.setAutoUnpin(true);
+    loop.step(board(0));
+    expect(loop.isPinned).toBe(false);
+    detected = null;
+    t.setStable(true);
+    const frame = board(dx);
+    const moved = manual.map(p => ({ x: p.x + dx, y: p.y })) as Corners;
+    const result = loop.step(frame);
+    expect(sample).not.toHaveBeenCalledWith(frame, manual);
+    if (result.corners) {
+      expect(result.corners).toEqual(moved);
+      expect(sample).toHaveBeenCalledWith(frame, moved);
+      expect(t.calls).toEqual([sampleSquares(frame, moved, 'screen')]);
+    } else {
+      expect(sample).not.toHaveBeenCalled();
+      expect(t.calls).toEqual([]);
+    }
+  });
+
+  it.each([[0, 0], [4, 0], [0, 4], [4, 4]])('rejects a gray quadrant at file %i, rank %i', (col, row) => {
+    const frame = board(0);
+    for (let y = 30 + 10 * row; y < 70 + 10 * row; y++) {
+      const start = 4 * (frame.width * y + 30 + 10 * col);
+      frame.data.fill(128, start, start + 40 * 4);
+    }
+    const t = setup({ detect: () => manual });
+    const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
+    loop.pin(manual, board(0));
+    t.setStable(true);
+    for (let i = 1; i < LOST_FRAMES; i++) {
+      expect(loop.step(frame).corners).toBeNull();
+      expect(t.calls).toEqual([]);
+    }
+    expect(loop.step(frame).event).toBe('lost');
+    expect(t.deps.sample).not.toHaveBeenCalled();
+    expect(t.calls).toEqual([null]);
   });
 
   it('tracks motion between releasing a handle and processing the next frame', () => {
@@ -370,7 +419,7 @@ describe('BoardLoop', () => {
     let detected: Corners | null = manual;
     const t = setup({ detect: () => detected });
     const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
-    loop.pin(manual);
+    loop.pin(manual, board(0));
     loop.setAutoUnpin(true);
     loop.step(board(0));
     expect(loop.isPinned).toBe(false);
@@ -386,7 +435,7 @@ describe('BoardLoop', () => {
   it.each([{ detection: null }, { detection: manual }])('blocks a four-file cover with pieces even with detection $detection', ({ detection }) => {
     const t = setup({ detect: () => detection });
     const loop = new BoardLoop({ ...t.deps, present: boardPresentAt, trackPin });
-    loop.pin(manual);
+    loop.pin(manual, board(0));
     loop.step(board(0));
     loop.setAutoUnpin(true);
     t.setStable(true);

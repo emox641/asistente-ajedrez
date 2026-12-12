@@ -27,6 +27,7 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
     return false;
   }
   const luminance: number[] = [];
+  const quadrantScores = [0, 0, 0, 0];
   const rowScores = [0, 0, 0, 0];
   const colScores = [0, 0, 0, 0];
   for (let row = 0; row < 8; row++) {
@@ -48,14 +49,24 @@ export function boardPresentAt(frame: Frame, corners: Corners): boolean {
       const i = luminance.length;
       const parity = (row + col) % 2 ? -1 : 1;
       const contrast = (neighbor: number) => Math.abs(lum - neighbor) >= 10 ? parity * Math.sign(lum - neighbor) : 0;
-      if (col) rowScores[row >> 1] += contrast(luminance[i - 1]);
-      if (row) colScores[col >> 1] += contrast(luminance[i - 8]);
+      const quadrant = (row >> 2) * 2 + (col >> 2);
+      if (col) {
+        const score = contrast(luminance[i - 1]);
+        rowScores[row >> 1] += score;
+        if (col % 4) quadrantScores[quadrant] += score;
+      }
+      if (row) {
+        const score = contrast(luminance[i - 8]);
+        colScores[col >> 1] += score;
+        if (row % 4) quadrantScores[quadrant] += score;
+      }
       luminance.push(lum);
     }
   }
   // En cada banda hay dos líneas de siete pares interiores. La polaridad debe coincidir.
-  return [1, -1].some(sign => [rowScores, colScores].every(bands =>
-    bands.filter(score => sign * score > 14 * MIN_CHECKER_SCORE).length >= 3));
+  return [1, -1].some(sign => quadrantScores.every(score => sign * score > 24 * MIN_CHECKER_SCORE)
+    && [rowScores, colScores].every(bands =>
+      bands.filter(score => sign * score > 14 * MIN_CHECKER_SCORE).length >= 3));
 }
 
 /** Sparse block matching in image pixels. The outer files and ranks help distinguish
@@ -161,9 +172,9 @@ export interface StepResult {
  * Parte pura del bucle principal, un paso por fotograma (ya reducido a 640 px):
  *
  * - Seguimiento: `detect(frame, prev)` con las esquinas suavizadas como `prev`; si falla con
- *   `prev`, un reintento sin él (re-adquisición). Mientras falla se mantienen las esquinas
- *   previas; tras 10 fallos seguidos el tablero se da por perdido: `onStableGrid(null)` una
- *   vez y se reinicia el suavizado.
+ *   `prev`, un reintento sin él (re-adquisición). Mientras falla solo se usan esquinas
+ *   verificadas por seguimiento. Tras 10 fallos seguidos se llama a `onStableGrid(null)`
+ *   una vez y se reinicia el suavizado.
  * - Esquinas fijadas a mano: son el `prev` del seguimiento. Solo se acepta una detección que
  *   quede a menos de 0.2 casillas de las esquinas actuales (sigue el pulso, no salta a otro
  *   cuadrilátero); si no, se comprueba el patrón en la zona fijada. Tras 10 ausencias el
@@ -182,7 +193,7 @@ export interface StepResult {
 export class BoardLoop<F> {
   private _corners: Corners | null = null;
   private pinned: Corners | null = null;
-  private pinFrame: F | null = null;
+  private reference: { frame: F; corners: Corners } | null = null;
   private misses = 0;
   private lostReported = false;
   private lostPending = false;
@@ -216,8 +227,8 @@ export class BoardLoop<F> {
 
   /** Fija las esquinas arrastradas a mano. */
   pin(c: Corners, frame: F | null = null): void {
-    this.pinFrame = frame !== null && this.deps.present(frame, c) ? frame : null;
     this.pinned = c.map((p) => ({ x: p.x, y: p.y })) as Corners;
+    this.reference = frame !== null && this.deps.present(frame, c) ? { frame, corners: this.pinned } : null;
     this._corners = this.pinned;
     this.deps.smoother.reset();
     this.misses = 0;
@@ -226,7 +237,7 @@ export class BoardLoop<F> {
   }
 
   unpin(): void {
-    this.pinFrame = null;
+    this.reference = null;
     this.pinned = null;
   }
 
@@ -254,26 +265,28 @@ export class BoardLoop<F> {
     const prev = this._corners ?? this.pinned;
     let raw = deps.detect(frame, prev);
     if (this.pinned) {
-      const tracked = this.pinFrame !== null && deps.trackPin
-        ? deps.trackPin(this.pinFrame, frame, this.pinned)
-        : this.pinned;
-      if (tracked && deps.present(frame, tracked)) {
-        const matches = raw && maxShift(raw, tracked) <= PIN_SNAP_CELLS * cellSize(tracked);
-        this.pinned = raw && matches ? raw : tracked;
-        this._corners = this.pinned;
-        this.pinFrame = frame;
-        if (matches && this.autoUnpin) this.unpin();
+      const tracked = this.track(frame);
+      // Without a reference image, only a matching detection can confirm the manual quad.
+      const anchor = this.reference && deps.trackPin ? tracked : this.pinned;
+      const matches = raw && anchor && maxShift(raw, anchor) <= PIN_SNAP_CELLS * cellSize(anchor);
+      const candidate = matches ? raw : tracked;
+      if (candidate && deps.present(frame, candidate)) {
+        this.pinned = candidate;
+        this._corners = candidate;
+        this.reference = { frame, corners: candidate };
+        if (matches && this.autoUnpin) this.pinned = null;
       } else {
         this._corners = null;
       }
     } else {
       if (!raw && prev) raw = deps.detect(frame, null);
-      const candidate = raw ?? prev;
-      if (candidate && !deps.present(frame, candidate)) {
-        raw = null;
+      const candidate = raw ?? this.track(frame);
+      if (candidate && deps.present(frame, candidate)) {
+        this.reference = { frame, corners: candidate };
+        this._corners = raw ? deps.smoother.push(raw) : candidate;
+      } else {
         this._corners = null;
       }
-      if (raw) this._corners = deps.smoother.push(raw);
     }
 
     if (this._corners && (this.pinned || raw)) {
@@ -284,7 +297,10 @@ export class BoardLoop<F> {
       if (this.misses >= LOST_FRAMES && !this.lostReported) {
         this.lostReported = true;
         if (this.autoUnpin) this.unpin();
-        if (!this.pinned) this._corners = null;
+        if (!this.pinned) {
+          this.reference = null;
+          this._corners = null;
+        }
         deps.smoother.reset();
         this.reportLost();
         event = 'lost';
@@ -326,6 +342,11 @@ export class BoardLoop<F> {
       this.flushLost();
     });
     return this.tail;
+  }
+
+  private track(frame: F): Corners | null {
+    if (!this.reference || !this.deps.trackPin) return null;
+    return this.deps.trackPin(this.reference.frame, frame, this.reference.corners);
   }
 
   private now(): number {
