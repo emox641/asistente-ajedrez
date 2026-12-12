@@ -16,22 +16,50 @@ export function loadCv(): Promise<void> {
   if (instance) return Promise.resolve();
   if (!loading) {
     loading = (async () => {
-      const mod: any = await import('@techstark/opencv-js');
-      let cv: any = mod.default ?? mod;
-      if (cv && typeof cv.then === 'function') {
-        cv = await cv;
-      } else if (!cv?.Mat) {
-        await new Promise<void>((resolve) => {
-          cv.onRuntimeInitialized = () => resolve();
-        });
-      }
-      instance = cv as CV;
+      const { opencvBox } = await import('./cvModule');
+      const mod: any = opencvBox.ns;
+      instance = (await resolveCvModule(mod.default ?? mod)).cv as CV;
     })().catch((err) => {
       loading = null;
       throw err;
     });
   }
   return loading;
+}
+
+/**
+ * Espera a que el módulo de OpenCV esté listo SIN usar `await` sobre él: el módulo de
+ * Emscripten es "thenable" y en la compilación de producción su `then` lanza
+ * "Promise.prototype.then called on incompatible receiver". Se acepta una promesa real
+ * del módulo, un módulo ya listo o uno que avisa con `onRuntimeInitialized` (con sondeo
+ * de `Mat` como respaldo por si el aviso ya pasó). Devuelve `{ cv }` porque resolver una
+ * promesa con el módulo volvería a llamar a su `then`.
+ */
+export async function resolveCvModule(cv: any, timeoutMs = 120_000): Promise<{ cv: any }> {
+  if (cv instanceof Promise) cv = await cv;
+  if (cv?.Mat) return { cv };
+  if (!cv) throw new Error('OpenCV no se pudo importar');
+  await new Promise<void>((resolve, reject) => {
+    const start = Date.now();
+    const prev = cv.onRuntimeInitialized;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const done = () => {
+      if (timer !== undefined) clearInterval(timer);
+      resolve();
+    };
+    cv.onRuntimeInitialized = () => {
+      if (typeof prev === 'function') prev();
+      done();
+    };
+    timer = setInterval(() => {
+      if (cv.Mat) done();
+      else if (Date.now() - start > timeoutMs) {
+        clearInterval(timer);
+        reject(new Error('OpenCV tardó demasiado en iniciarse'));
+      }
+    }, 50);
+  });
+  return { cv };
 }
 
 /** OpenCV ya cargado; lanza si aún no se llamó (y esperó) a `loadCv()`. */
