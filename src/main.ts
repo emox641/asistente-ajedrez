@@ -124,6 +124,9 @@ function engineDead(): void {
   engineRetry.hidden = false;
   showError(ENGINE_ERROR);
 }
+/** Identifica la versión publicada en el registro de arranque. */
+const BUILD_ID = '12dic-d';
+
 /** Deja constancia del paso de arranque (ver el diagnóstico de index.html). */
 function bootStep(step: string): void {
   (window as unknown as { __bootStep?: (s: string) => void }).__bootStep?.(step);
@@ -166,6 +169,7 @@ engineRetry.onclick = () => {
   stockfish.invalidate(); // descarta la carga atascada y empieza otra
   void loadEngine();
 };
+bootStep('versión ' + BUILD_ID + (IS_IOS ? ' iOS' : '') + (navigator.serviceWorker?.controller ? ' (caché sin conexión activa)' : ' (sin caché)'));
 bootStep('cargando visión');
 const cvReady = loadCv().then(
   () => {
@@ -572,7 +576,10 @@ const watchdog = new FrameWatchdog();
 /** Generación de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
 let chain = 0;
 let lastVideoTime = -1;
-let firstFrameLogged = false;
+let processedCount = 0;
+let cameraOpenedAt = 0;
+/** Fotogramas en los que se anota el avance en el registro de arranque. */
+const FRAME_LOG_AT = new Set([1, 2, 3, 5, 10, 20, 50, 100, 200]);
 let lastProcessed = -Infinity;
 /** Máximo de fotogramas analizados por segundo: 15 en iPhone, 30 en el resto. */
 const PROCESS_INTERVAL_MS = IS_IOS ? 1000 / 15 : 1000 / 30;
@@ -589,9 +596,9 @@ function onFrame(gen: number): void {
     try {
       const frame = grabFrame();
       if (frame) {
-        if (!firstFrameLogged) {
-          firstFrameLogged = true;
-          bootStep('procesando fotogramas');
+        processedCount++;
+        if (FRAME_LOG_AT.has(processedCount) || processedCount % 500 === 0) {
+          bootStep('fotograma ' + processedCount + ' a los ' + Math.round((now - cameraOpenedAt) / 1000) + ' s');
         }
         const r = loop.step(frame);
         afterStep(session, r);
@@ -682,7 +689,8 @@ async function main(): Promise<void> {
   requestAnimationFrame(watch);
   try {
     await camera.start();
-    bootStep('cámara abierta');
+    cameraOpenedAt = performance.now();
+    bootStep('cámara abierta ' + (video.videoWidth || '?') + 'x' + (video.videoHeight || '?'));
     watchdog.frame(performance.now());
     restartChain();
   } catch (err) {
