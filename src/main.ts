@@ -1,4 +1,4 @@
-﻿import './ui/styles.css';
+import './ui/styles.css';
 import './app.css';
 import { Chess } from 'chess.js';
 import type { UciMove } from './types';
@@ -42,15 +42,15 @@ app.innerHTML = `
       <div class="app-decision" aria-live="polite"></div>
       <p class="app-hint" role="status" hidden></p>
       <div class="app-correction chess-panel chess-actions" hidden>
-        <button type="button">No se moviÃ³ nada</button>
+        <button type="button">No se movió nada</button>
       </div>
       <div class="app-board" hidden></div>
       <details class="app-about">
         <summary>Acerca de</summary>
         <p>Motor: Stockfish 19 (GPL-3.0), paquete npm <code>stockfish</code> ${STOCKFISH_NPM_VERSION} (Stockfish.js).</p>
         <ul>
-          <li><a href="https://github.com/official-stockfish/Stockfish" target="_blank" rel="noopener">Stockfish (cÃ³digo fuente)</a></li>
-          <li><a href="https://github.com/nmrugg/stockfish.js" target="_blank" rel="noopener">Stockfish.js (cÃ³digo fuente de la versiÃ³n para el navegador)</a></li>
+          <li><a href="https://github.com/official-stockfish/Stockfish" target="_blank" rel="noopener">Stockfish (código fuente)</a></li>
+          <li><a href="https://github.com/nmrugg/stockfish.js" target="_blank" rel="noopener">Stockfish.js (código fuente de la versión para el navegador)</a></li>
           <li><a href="https://www.npmjs.com/package/stockfish/v/${STOCKFISH_NPM_VERSION}" target="_blank" rel="noopener">Paquete npm stockfish ${STOCKFISH_NPM_VERSION}</a></li>
           <li><a href="/engine/Copying.txt" target="_blank">Licencia (GPL-3.0)</a></li>
         </ul>
@@ -73,7 +73,7 @@ const engineRetry = $<HTMLButtonElement>('.app-engine-retry');
 
 const errors = new Set<string>();
 function renderErrors(): void {
-  errorEl.textContent = [...errors].join(' Â· ');
+  errorEl.textContent = [...errors].join(' · ');
   errorEl.hidden = errors.size === 0;
 }
 function showError(message: string): void {
@@ -84,26 +84,26 @@ function clearError(message: string): void {
   if (errors.delete(message)) renderErrors();
 }
 
-/** Avisos pasajeros bajo el estado (reflejo, reconexiÃ³n de la cÃ¡mara). */
+/** Avisos pasajeros bajo el estado (reflejo, reconexión de la cámara). */
 const hints = new Set<string>();
 function setHint(message: string, on: boolean): void {
   if (on) hints.add(message);
   else hints.delete(message);
-  hintEl.textContent = [...hints].join(' Â· ');
+  hintEl.textContent = [...hints].join(' · ');
   hintEl.hidden = hints.size === 0;
 }
 const ENGINE_ERROR = 'No se pudo cargar el motor';
 const GLARE_HINT = 'Hay un reflejo o algo tapa el tablero';
-const RECONNECTING = 'Reconectando la cÃ¡maraâ€¦';
+const RECONNECTING = 'Reconectando la cámara…';
 
-// ---------- Motor y visiÃ³n (se cargan mientras el usuario elige) ----------
+// ---------- Motor y visión (se cargan mientras el usuario elige) ----------
 /** Sin progreso de descarga durante este tiempo se ofrece reintentar (la descarga sigue). */
 const ENGINE_STALL_MS = 8000;
 let engineStall: ReturnType<typeof setTimeout> | undefined;
 function engineProgress(fraction: number): void {
   clearTimeout(engineStall);
   engineStatus.hidden = false;
-  engineStatus.textContent = `Descargando el motorâ€¦ ${Math.round(fraction * 100)} %`;
+  engineStatus.textContent = `Descargando el motor… ${Math.round(fraction * 100)} %`;
   engineRetry.hidden = true;
   engineStall = setTimeout(() => {
     engineStatus.textContent += ' (la descarga va lenta)';
@@ -122,24 +122,24 @@ function engineDead(): void {
   engineRetry.hidden = false;
   showError(ENGINE_ERROR);
 }
-/** Identifica la versiÃ³n publicada en el registro de arranque. */
+/** Identifica la versión publicada en el registro de arranque. */
 const BUILD_ID = '12dic-e';
 
-/** Deja constancia del paso de arranque (ver el diagnÃ³stico de index.html). */
+/** Deja constancia del paso de arranque (ver el diagnóstico de index.html). */
 function bootStep(step: string): void {
   (window as unknown as { __bootStep?: (s: string) => void }).__bootStep?.(step);
 }
 
-/** iPhone/iPad (tambiÃ©n iPadOS que se presenta como Mac). */
+/** iPhone/iPad (también iPadOS que se presenta como Mac). */
 const UA = navigator.userAgent ?? '';
 const IS_IOS = /iPhone|iPad|iPod/.test(UA) || (UA.includes('Macintosh') && navigator.maxTouchPoints > 1);
 const stockfish = new StockfishEngine({ onProgress: engineProgress, preferThreaded: !IS_IOS });
-// Lo que recibe GameSession: si una bÃºsqueda falla o no responde, descarta el worker y arranca
-// uno nuevo una vez; asÃ­ nunca se queda en "Pensandoâ€¦" sin aviso.
+// Lo que recibe GameSession: si una búsqueda falla o no responde, descarta el worker y arranca
+// uno nuevo una vez; así nunca se queda en "Pensando…" sin aviso.
 const engine = new GuardedEngine(stockfish, {
   onRecovered: () => {
     engineReady();
-    loop.rearm(); // la sesiÃ³n vuelve a pedir la jugada con la siguiente rejilla estable
+    loop.rearm(); // la sesión vuelve a pedir la jugada con la siguiente rejilla estable
   },
   onDead: engineDead,
 });
@@ -167,22 +167,22 @@ engineRetry.onclick = () => {
   stockfish.invalidate(); // descarta la carga atascada y empieza otra
   void loadEngine();
 };
-bootStep('versiÃ³n ' + BUILD_ID + (IS_IOS ? ' iOS' : '') + (navigator.serviceWorker?.controller ? ' (cachÃ© sin conexiÃ³n activa)' : ' (sin cachÃ©)'));
-bootStep('cargando visiÃ³n');
+bootStep('versión ' + BUILD_ID + (IS_IOS ? ' iOS' : '') + (navigator.serviceWorker?.controller ? ' (caché sin conexión activa)' : ' (sin caché)'));
+bootStep('cargando visión');
 const cvReady = loadCv().then(
   () => {
-    bootStep('visiÃ³n lista');
+    bootStep('visión lista');
     return true;
   },
   (err) => {
     console.error(err);
-    bootStep('visiÃ³n fallÃ³');
-    showError('No se pudo cargar la visiÃ³n');
+    bootStep('visión falló');
+    showError('No se pudo cargar la visión');
     return false;
   },
 );
-// El motor se carga DESPUÃ‰S de la visiÃ³n: compilar los dos a la vez dispara la memoria y
-// Safari en iPhone cierra la pÃ¡gina (pantalla en blanco).
+// El motor se carga DESPUÉS de la visión: compilar los dos a la vez dispara la memoria y
+// Safari en iPhone cierra la página (pantalla en blanco).
 void cvReady.then(() => {
   bootStep('cargando motor');
   return loadEngine();
@@ -210,7 +210,7 @@ const status = new StatusBar(statusRoot, {
     loop.rearm();
   },
   onChangeColor: () => {
-    // Conserva la partida (posiciÃ³n, historial y orientaciÃ³n); solo cambia el color asistido.
+    // Conserva la partida (posición, historial y orientación); solo cambia el color asistido.
     closeModal();
     player = player === 'w' ? 'b' : 'w';
     void session.changePlayer(player);
@@ -232,8 +232,8 @@ const loop: BoardLoop<Frame> = new BoardLoop<Frame>({
   resetStable: () => stability.reset(),
 });
 
-// ---------- Decisiones del usuario (correcciÃ³n, promociÃ³n, confirmaciÃ³n) ----------
-/** Hay un selector abierto: el bucle estÃ¡ congelado hasta que el usuario conteste o se cierre. */
+// ---------- Decisiones del usuario (corrección, promoción, confirmación) ----------
+/** Hay un selector abierto: el bucle está congelado hasta que el usuario conteste o se cierre. */
 let picking = false;
 /** Se incrementa al abrir o cerrar un selector: las respuestas de uno ya cerrado se ignoran. */
 let pickToken = 0;
@@ -244,7 +244,7 @@ function openModal(): number {
   return ++pickToken;
 }
 
-/** Cierra cualquier selector abierto: MiniBoard no tiene cancelaciÃ³n, asÃ­ que se rehace. */
+/** Cierra cualquier selector abierto: MiniBoard no tiene cancelación, así que se rehace. */
 function closeModal(): void {
   if (!picking) return;
   pickToken++;
@@ -280,7 +280,7 @@ function finish(token: number, action: () => Promise<unknown>): void {
   });
 }
 
-/** Pide la pieza de cada promociÃ³n de `moves` (dama preseleccionada) y luego `then(elegidas)`. */
+/** Pide la pieza de cada promoción de `moves` (dama preseleccionada) y luego `then(elegidas)`. */
 function withPromotions(token: number, moves: UciMove[], then: (moves: UciMove[]) => void): void {
   if (!moves.some((m) => m.promotion)) {
     then(moves);
@@ -299,12 +299,12 @@ function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['
   const s = session;
   boardRoot.hidden = false;
   correctionBar.hidden = false;
-  board.render(s.fen, undefined, player === 'b'); // fija la orientaciÃ³n que usarÃ¡ pickMove
+  board.render(s.fen, undefined, player === 'b'); // fija la orientación que usará pickMove
   void board.pickMove(s.fen, candidates.slice(0, 3)).then((moves) => {
     if (token !== pickToken) return;
     correctionBar.hidden = true;
-    // Una candidata con promociÃ³n viene con dama: se pregunta la pieza antes de registrarla.
-    // Con "Otra jugada" MiniBoard ya preguntÃ³ la pieza: no se vuelve a preguntar.
+    // Una candidata con promoción viene con dama: se pregunta la pieza antes de registrarla.
+    // Con "Otra jugada" MiniBoard ya preguntó la pieza: no se vuelve a preguntar.
     const fromCandidates = candidates.some((c) => c.length === moves.length
       && c.every((m, i) => m.from === moves[i].from && m.to === moves[i].to && m.promotion === moves[i].promotion));
     const record = (chosen: UciMove[]) => finish(token, () => s.applyCorrection(chosen));
@@ -316,7 +316,7 @@ function openPick(candidates: Extract<SessionState, { s: 'needs-correction' }>['
 correctionBar.querySelector('button')!.onclick = () => {
   if (!picking) return;
   const s = session;
-  // applyCorrection([]) no aplica ninguna jugada y vuelve al turno actual (rival o tÃº).
+  // applyCorrection([]) no aplica ninguna jugada y vuelve al turno actual (rival o tú).
   finish(pickToken, () => s.applyCorrection([]));
 };
 
@@ -336,8 +336,8 @@ function san(fen: string, moves: UciMove[]): string {
 }
 
 /**
- * Selector manual de jugadas desde la posiciÃ³n conocida. `continuity`: tras perder la
- * continuidad (cualquier nÃºmero de jugadas y el turno); si no, el tablero sin resolver (hasta 2).
+ * Selector manual de jugadas desde la posición conocida. `continuity`: tras perder la
+ * continuidad (cualquier número de jugadas y el turno); si no, el tablero sin resolver (hasta 2).
  */
 function manualLine(continuity: boolean): void {
   const token = openModal();
@@ -350,10 +350,10 @@ function manualLine(continuity: boolean): void {
     for (const m of line) preview.move(m);
     decision.replaceChildren();
     board.render(preview.fen(), undefined, player === 'b');
-    note(line.length ? `Jugadas: ${san(s.fen, line)}` : 'Toca "AÃ±adir jugada" por cada jugada que se hizo.');
+    note(line.length ? `Jugadas: ${san(s.fen, line)}` : 'Toca "Añadir jugada" por cada jugada que se hizo.');
     if (message) note(message);
     if (continuity || line.length < 2) {
-      button('AÃ±adir jugada', () => {
+      button('Añadir jugada', () => {
         decision.replaceChildren();
         void board.pickMove(preview.fen(), [], true).then(([m]) => {
           if (token !== pickToken) return;
@@ -362,7 +362,7 @@ function manualLine(continuity: boolean): void {
         });
       });
     }
-    if (line.length) button('Quitar la Ãºltima', () => { line.pop(); menu(); });
+    if (line.length) button('Quitar la última', () => { line.pop(); menu(); });
     if (continuity) {
       const confirmTurn = (turn: 'w' | 'b') => {
         void loop.exclusive(async () => {
@@ -372,13 +372,13 @@ function manualLine(continuity: boolean): void {
             closeModal();
             onState(s.state);
             loop.rearm();
-          } else menu('Eso no coincide con lo que ve la cÃ¡mara: revisa las jugadas.');
+          } else menu('Eso no coincide con lo que ve la cámara: revisa las jugadas.');
         });
       };
       button('Juegan blancas', () => confirmTurn('w'));
       button('Juegan negras', () => confirmTurn('b'));
     } else {
-      button(line.length ? 'Confirmar jugadas' : 'No se moviÃ³ nada', () => finish(token, () => s.applyCorrection(line)));
+      button(line.length ? 'Confirmar jugadas' : 'No se movió nada', () => finish(token, () => s.applyCorrection(line)));
     }
     button('Cancelar', () => {
       closeModal();
@@ -398,7 +398,7 @@ function confirmSeen(moves: UciMove[]): void {
       if (token !== pickToken) return;
       closeModal();
       onState(s.state);
-      if (!ok) note('Eso no coincide con lo que ve la cÃ¡mara: usa "Corregir".');
+      if (!ok) note('Eso no coincide con lo que ve la cámara: usa "Corregir".');
       loop.rearm();
     });
   });
@@ -409,7 +409,7 @@ function onState(st: SessionState): void {
   canvas.classList.toggle('is-editable', st.s === 'waiting-start');
   loop.setAutoUnpin(st.s !== 'waiting-start');
   if (picking) {
-    // El selector abierto sigue mientras la sesiÃ³n espere esa respuesta.
+    // El selector abierto sigue mientras la sesión espere esa respuesta.
     if (st.s === 'needs-correction' || st.s === 'promotion' || st.s === 'confirm-position' || st.s === 'unresolved') return;
     closeModal();
   }
@@ -419,7 +419,7 @@ function onState(st: SessionState): void {
   if (st.s === 'needs-correction') openPick(st.candidates);
   else if (st.s === 'promotion') askPromotion(st.moves);
   else if (st.s === 'confirm-position') {
-    if (st.moves.length) note(`La cÃ¡mara ve: ${san(session.fen, st.moves)}`);
+    if (st.moves.length) note(`La cámara ve: ${san(session.fen, st.moves)}`);
     button('Correcto', () => confirmSeen(st.moves));
     button('Corregir', () => manualLine(true));
   } else if (st.s === 'unresolved' && st.correctable) {
@@ -456,15 +456,15 @@ let grabCtx: Ctx2D | null = null;
 let frameW = 0;
 let frameH = 0;
 
-/** Fotograma actual reducido a 640 px de lado mayor (misma proporciÃ³n). Un solo lienzo reutilizado. */
+/** Fotograma actual reducido a 640 px de lado mayor (misma proporción). Un solo lienzo reutilizado. */
 function grabFrame(): Frame | null {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) return null;
   const { width: w, height: h } = processingSize(vw, vh);
   if (!grabCanvas) {
-    // En iPhone se usa un lienzo normal: Safari pierde memoria al pasar vÃ­deo una y otra vez
-    // por un OffscreenCanvas y acaba cerrando la pÃ¡gina.
+    // En iPhone se usa un lienzo normal: Safari pierde memoria al pasar vídeo una y otra vez
+    // por un OffscreenCanvas y acaba cerrando la página.
     grabCanvas = !IS_IOS && typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas');
     grabCtx = grabCanvas.getContext('2d', { willReadFrequently: true }) as Ctx2D | null;
   }
@@ -477,7 +477,7 @@ function grabFrame(): Frame | null {
   return grabCtx.getImageData(0, 0, w, h);
 }
 
-// ---------- SuperposiciÃ³n ----------
+// ---------- Superposición ----------
 const overlayCtx = canvas.getContext('2d')!;
 let view: FitTransform | null = null;
 /** Esquinas mientras el usuario arrastra una asa. */
@@ -508,7 +508,7 @@ function draw(): void {
   overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
   overlayCtx.clearRect(0, 0, pw, ph);
   if (!frameW || !cw || !ch) return;
-  // El fotograma de 640 px tiene la proporciÃ³n del vÃ­deo, que se ve con object-fit: cover.
+  // El fotograma de 640 px tiene la proporción del vídeo, que se ve con object-fit: cover.
   view = fitTransform(frameW, frameH, cw, ch, 'cover');
   const k = dpr * view.scale;
   overlayCtx.setTransform(k, 0, 0, k, dpr * view.offsetX, dpr * view.offsetY);
@@ -567,7 +567,7 @@ canvas.addEventListener('pointercancel', endDrag);
 
 // ---------- Bucle ----------
 const watchdog = new FrameWatchdog();
-/** GeneraciÃ³n de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
+/** Generación de la cadena de fotogramas: al relanzarla, las llamadas viejas se ignoran. */
 let chain = 0;
 let lastVideoTime = -1;
 let processedCount = 0;
@@ -575,15 +575,15 @@ let cameraOpenedAt = 0;
 /** Fotogramas en los que se anota el avance en el registro de arranque. */
 const FRAME_LOG_AT = new Set([1, 2, 3, 5, 10, 20, 50, 100, 200]);
 let lastProcessed = -Infinity;
-/** MÃ¡ximo de fotogramas analizados por segundo: 15 en iPhone, 30 en el resto. */
+/** Máximo de fotogramas analizados por segundo: 15 en iPhone, 30 en el resto. */
 const PROCESS_INTERVAL_MS = IS_IOS ? 1000 / 15 : 1000 / 30;
 
 function onFrame(gen: number): void {
   if (gen !== chain) return;
   const now = performance.now();
   watchdog.frame(now);
-  // Limita cuÃ¡ntos fotogramas se analizan por segundo (la cÃ¡mara puede dar 60): menos
-  // memoria y calor, sobre todo en iPhone, donde Safari cierra la pÃ¡gina si se pasa.
+  // Limita cuántos fotogramas se analizan por segundo (la cámara puede dar 60): menos
+  // memoria y calor, sobre todo en iPhone, donde Safari cierra la página si se pasa.
   const due = now - lastProcessed >= PROCESS_INTERVAL_MS;
   if (due) {
     lastProcessed = now;
@@ -608,7 +608,7 @@ function processAndDraw(now: number): void {
         else if (r.event === 'grid' || r.event === 'lost') setHint(GLARE_HINT, false);
       }
     } catch (err) {
-      // Un fallo de visiÃ³n (p. ej. de OpenCV) no es una pÃ©rdida de la cÃ¡mara: se quita el
+      // Un fallo de visión (p. ej. de OpenCV) no es una pérdida de la cámara: se quita el
       // consejo y se vuelve a intentar con el siguiente fotograma.
       console.error(err);
       session.invalidateVision();
@@ -638,10 +638,10 @@ function restartChain(): void {
   scheduleFrame(chain);
 }
 
-/** La cÃ¡mara se interrumpiÃ³ (pestaÃ±a oculta, pista muda, reconexiÃ³n, fotogramas parados). */
+/** La cámara se interrumpió (pestaña oculta, pista muda, reconexión, fotogramas parados). */
 function interruptCamera(): void {
   if (!session) return;
-  session.interrupt(); // al volver hay que confirmar la posiciÃ³n y el turno
+  session.interrupt(); // al volver hay que confirmar la posición y el turno
   loop.rearm();
   draw();
 }
@@ -660,7 +660,7 @@ const camera = new CameraKeeper(video, {
   onReconnected: () => {
     watchdog.armRetry(performance.now());
     setHint(RECONNECTING, false);
-    clearError('No se pudo abrir la cÃ¡mara');
+    clearError('No se pudo abrir la cámara');
     loop.rearm();
     restartChain();
   },
@@ -668,11 +668,11 @@ const camera = new CameraKeeper(video, {
     watchdog.armRetry(performance.now());
     console.error(err);
     setHint(RECONNECTING, false);
-    showError('No se pudo abrir la cÃ¡mara');
+    showError('No se pudo abrir la cámara');
   },
 });
 
-/** Vigilante en cada rAF: si no llegan fotogramas, relanza la cadena o reabre la cÃ¡mara. */
+/** Vigilante en cada rAF: si no llegan fotogramas, relanza la cadena o reabre la cámara. */
 function watch(): void {
   if (document.visibilityState === 'visible' && !camera.waitingForUnmute) {
     const action = watchdog.check(performance.now());
@@ -685,17 +685,17 @@ function watch(): void {
 // ---------- Arranque ----------
 async function main(): Promise<void> {
   await chooseSetup();
-  bootStep('abriendo cÃ¡mara');
+  bootStep('abriendo cámara');
   requestAnimationFrame(watch);
   try {
     await camera.start();
     cameraOpenedAt = performance.now();
-    bootStep('cÃ¡mara abierta ' + (video.videoWidth || '?') + 'x' + (video.videoHeight || '?'));
+    bootStep('cámara abierta ' + (video.videoWidth || '?') + 'x' + (video.videoHeight || '?'));
     watchdog.frame(performance.now());
     restartChain();
   } catch (err) {
     console.error(err);
-    showError('No se pudo abrir la cÃ¡mara');
+    showError('No se pudo abrir la cámara');
     watchdog.armRetry(performance.now());
   }
   processingReady = await cvReady;
