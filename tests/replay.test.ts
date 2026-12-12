@@ -51,6 +51,22 @@ describe('replayFrames (sintético, sin vídeos)', () => {
     expect(r.acceptedWrong).toBe(0);
     expect(r.correct).toBe(PLIES);
   }, 120_000);
+
+  it('pantalla: la partida entera (capturas y los dos enroques cortos)', async () => {
+    const r = await replayFrames(positionSequence(fens), PGN, { mode: 'screen', player: 'w' });
+    expect(r.total).toBe(32);
+    expect(r.acceptedWrong).toBe(0);
+    expect(r.correct).toBe(32);
+    expect(r.neverDetected).toBe(0);
+  }, 600_000);
+
+  it('físico en perspectiva: la partida entera (capturas y enroques)', async () => {
+    const r = await replayFrames(positionSequence(fens, { style: 'physical' }), PGN, { mode: 'physical', player: 'w' });
+    expect(r.total).toBe(32);
+    expect(r.acceptedWrong).toBe(0);
+    expect(r.correct).toBe(32);
+    expect(r.neverDetected).toBe(0);
+  }, 600_000);
 });
 
 const VIDEOS = ['fisico-dia', 'fisico-luz', 'chesscom'];

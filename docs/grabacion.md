@@ -30,7 +30,7 @@ Cada vídeo dura unos 5 a 8 minutos (32 jugadas, con una pausa tras cada una).
 4. **Capturas**: cuando una jugada es una captura (lleva una `x`), primero **quita del tablero la pieza capturada** y déjala fuera, a un lado, **fuera de la imagen**; luego mueve tu pieza a esa casilla.
 5. **Enroque corto (`O-O`)**: mueve primero el rey dos casillas y luego la torre. Hay dos enroques en esta partida (jugada 5 de las negras y jugada 16 de las blancas).
 6. Al terminar la última jugada (16... Ta7) espera **unos 3 segundos** quieto y para la grabación.
-7. Si te equivocas con una jugada, **no pares**: déjala como estaba, espera, y vuelve a empezar la grabación desde el principio. Es mejor repetir un vídeo que arreglarlo.
+7. Si te equivocas con una jugada, **detén la grabación y repítela desde el principio**. Es mejor repetir un vídeo que arreglarlo.
 
 ### Consejos para el tablero físico
 
