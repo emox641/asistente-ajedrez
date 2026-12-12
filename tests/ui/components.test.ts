@@ -47,6 +47,17 @@ it('accepts legal taps and ignores an illegal destination', async () => {
   expect(await pick).toEqual([e4]);
 });
 
+it('N6: cancelar tras elegir origen devuelve el tablero sin jugada', async () => {
+  const board = new MiniBoard(root);
+  const picked = board.pickMove(DEFAULT_POSITION, [], true);
+  square('e2').click();
+  button('Cancelar').click();
+  expect(await picked).toEqual([]);
+  expect(square('e2').textContent).toBe('♙');
+  expect(square('e2').hasAttribute('disabled')).toBe(true);
+  expect(button('Cancelar')).toBeUndefined();
+});
+
 it('offers SAN sequences and preserves their move order', async () => {
   const pick = new MiniBoard(root).pickMove(DEFAULT_POSITION, [[e4], [e4, e5], [{ from: 'g1', to: 'f3' }]]);
   expect(button('e4')).toBeDefined();
@@ -120,6 +131,19 @@ it('asks for the promotion piece with Dama preselected and returns the chosen li
   button('Confirmar').click();
   expect(await picked).toEqual([{ from: 'a7', to: 'a8', promotion: 'n' }, { from: 'h7', to: 'g6' }]);
   expect(line[0].promotion).toBe('q');
+});
+
+it('N2: explica la respuesta ilegal y permite corregir o elegir otra pieza', async () => {
+  const line = [{ from: 'a7', to: 'a8', promotion: 'q' as const }, { from: 'c6', to: 'b6' }];
+  const picked = choosePromotion(root, line, moves => moves[0].promotion !== 'n', vi.fn());
+  button('Caballo').click();
+  button('Confirmar').click();
+  expect(root.textContent).toContain('Con esa pieza la siguiente jugada no es posible');
+  expect(button('Corregir')).toBeDefined();
+  button('Torre').click();
+  expect(root.textContent).not.toContain('no es posible');
+  button('Confirmar').click();
+  expect(await picked).toEqual([{ ...line[0], promotion: 'r' }, line[1]]);
 });
 
 it('offers the search time with a Spanish label and the 1.5 s default', async () => {

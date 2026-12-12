@@ -64,7 +64,7 @@ export class MiniBoard {
     this.controls.append(button);
   }
 
-  pickMove(fen: string, candidates: UciMove[][] = []): Promise<UciMove[]> {
+  pickMove(fen: string, candidates: UciMove[][] = [], cancellable = false): Promise<UciMove[]> {
     const game = new Chess(fen);
     const legal = game.moves({ verbose: true });
     this.selected = undefined;
@@ -73,7 +73,9 @@ export class MiniBoard {
     this.render(fen, undefined, this.flipped);
 
     return new Promise(resolve => {
+      let cancel: HTMLButtonElement | undefined;
       const finish = (moves: UciMove[]) => {
+        cancel?.remove();
         this.tap = undefined;
         this.selected = undefined;
         this.controls.replaceChildren();
@@ -119,6 +121,13 @@ export class MiniBoard {
       }
       if (this.controls.childElementCount) this.option('Otra jugada', manual);
       else manual();
+      if (cancellable) {
+        cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = 'Cancelar';
+        cancel.onclick = () => finish([]);
+        this.controls.after(cancel);
+      }
     });
   }
 }

@@ -330,6 +330,26 @@ describe('promoción (C2)', () => {
     expect(s.fen).toBe(play(fen, ...moves));
   });
 
+  it('N2: permite volver a elegir si el caballo impide la respuesta del rey', async () => {
+    const s = new GameSession('w', new FakeEngine());
+    await s.onStableGrid(gridFromFen(START_FEN));
+    const fen = '8/P7/2k5/8/8/8/8/6K1 w - - 0 1';
+    s['chess'] = new Chess(fen);
+    const after = play(fen, 'a7a8q', 'c6b6');
+    await s.onStableGrid(gridFromFen(after));
+    expect(s.state.s).toBe('promotion');
+    if (s.state.s !== 'promotion') return;
+    const line = s.state.moves;
+    const invalid = [{ ...line[0], promotion: 'n' as const }, line[1]];
+    expect(s.canApplyLine(invalid)).toBe(false);
+    await s.applyCorrection(invalid);
+    expect(s.fen).toBe(fen);
+    expect(s.state).toEqual({ s: 'promotion', moves: line });
+    expect(s.canApplyLine(line)).toBe(true);
+    await s.applyCorrection(line);
+    expect(s.fen).toBe(after);
+  });
+
   it('a8=C deja tablas por material insuficiente', async () => {
     const s = new GameSession('w', new FakeEngine());
     await s.onStableGrid(gridFromFen(START_FEN));

@@ -265,7 +265,10 @@ function withPromotions(token: number, moves: UciMove[], then: (moves: UciMove[]
     then(moves);
     return;
   }
-  void choosePromotion(decision, moves).then((chosen) => {
+  const s = session;
+  void choosePromotion(decision, moves, line => s.canApplyLine(line), () => {
+    if (token === pickToken) manualLine(s.state.s === 'confirm-position');
+  }).then((chosen) => {
     if (token === pickToken) then(chosen);
   });
 }
@@ -331,9 +334,9 @@ function manualLine(continuity: boolean): void {
     if (continuity || line.length < 2) {
       button('Añadir jugada', () => {
         decision.replaceChildren();
-        void board.pickMove(preview.fen()).then(([m]) => {
+        void board.pickMove(preview.fen(), [], true).then(([m]) => {
           if (token !== pickToken) return;
-          line.push(m);
+          if (m) line.push(m);
           menu();
         });
       });

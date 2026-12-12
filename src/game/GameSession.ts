@@ -296,14 +296,19 @@ export class GameSession {
     this.set({ s: 'confirm-position', turn: next.turn(), moves });
   }
 
-  /** Aplica jugadas sobre la posición actual (si todas son legales) y continúa. */
-  private async commit(moves: UciMove[]): Promise<void> {
+  /** Comprueba toda la secuencia sin tocar el historial de la partida. */
+  canApplyLine(moves: UciMove[]): boolean {
     const next = new Chess(this.chess.fen());
     try {
       for (const m of moves) applyUci(next, m);
     } catch {
-      return; // jugada ilegal: se ignora
+      return false;
     }
+    return true;
+  }
+
+  private async commit(moves: UciMove[]): Promise<void> {
+    if (!this.canApplyLine(moves)) return;
     this.cancelEngine();
     this.resume = null;
     this.unresolvedAt = null;
